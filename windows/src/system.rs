@@ -75,14 +75,14 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Every extension pry offers itself for in "Open with". The list matches
-/// what v0.1 actually opens well: media, text and code.
+/// what pry actually opens well: media, text and code, and pages (v0.2).
 pub const OPEN_WITH: &[&str] = &[
     "ogg", "oga", "opus", "spx", "mka", "weba", "wma", "ape", "wv", "tta", "tak", "mpc", "ac3", "eac3", "dts", "amr",
     "dsf", "dff", "mod", "xm", "s3m", "it", "mp3", "wav", "flac", "aac", "m4a", "m4b", "aif", "aiff", "caf", "au",
     "mkv", "mk3d", "webm", "avi", "flv", "f4v", "wmv", "asf", "ogv", "ogm", "vob", "mpg", "mpeg", "m2v", "m2ts", "mts",
     "ts", "rm", "rmvb", "divx", "mxf", "nut", "ivf", "y4m", "dv", "wtv", "nsv", "amv", "mp4", "m4v", "mov", "3gp",
     "3g2", "txt", "md", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
-    "srt", "ass", "ssa", "vtt",
+    "srt", "ass", "ssa", "vtt", "html", "htm", "xhtml", "svg", "mht", "mhtml",
 ];
 
 const APP_KEY: &str = r"Software\Classes\Applications\pry.exe";
