@@ -17,6 +17,8 @@ pub enum Set {
     Text,
     /// Hex view: bytes per row and zoom.
     Hex,
+    /// The HTML viewer: zoom, and source to see the markup.
+    Page,
 }
 
 /// Playback speeds, 0.5x to 2x in quarter steps. mpv's `speed` property.
