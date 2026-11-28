@@ -14,6 +14,7 @@ use crate::actions::{self, Set, Settings};
 use crate::convert;
 use crate::detect::{self, Kind};
 use crate::html;
+use crate::resident;
 use crate::mpv::Player;
 use crate::viewer::{Mode, Source, Viewer};
 use crate::waveform::Waveform;
@@ -34,6 +35,10 @@ enum Msg {
     Page { id: u64, path: PathBuf, mhtml: Option<Arc<html::Mhtml>> },
     /// Something the page's webview reported, tagged with its open id.
     Html(u64, html::Event),
+    /// Another launch handed this resident pry a file. The window is
+    /// already shown. `reply` is kept only for `--bench-warm`.
+    Remote { req: resident::Request, reply: Option<resident::Reply>, received: Instant, shown: Instant },
+    Tray(resident::TrayCmd),
 }
 
 enum Content {
@@ -69,6 +74,14 @@ pub struct App {
     settings: Settings,
     /// The current or last conversion. It outlives switching files.
     convert_job: Option<convert::Job>,
+    /// This process is the session's resident pry: closing the window hides
+    /// it to the tray instead of quitting.
+    resident_on: bool,
+    tray: Option<resident::Tray>,
+    quitting: bool,
+    /// Hiding to the tray takes two frames: one to draw the empty window (so
+    /// the next show never flashes the old file), then hide.
+    hide_stage: u8,
     /// The open file is a page, even while its source or hex is shown.
     opened_as_page: bool,
     page_loaded: bool,
@@ -145,12 +158,17 @@ impl BarRow {
 }
 
 struct Bench {
+    /// `started_ms` is the time at `started`, in ms since the measured
+    /// process was created: this one (cold), or the launching one (warm).
     started: Instant,
     started_ms: f64,
     frames: u32,
     window_ms: Arc<OnceLock<f64>>,
+    first_frame_ms: Option<f64>,
     marks: Vec<(&'static str, f64)>,
     deadline: Instant,
+    /// Warm runs answer the launching process instead of printing.
+    reply: Option<resident::Reply>,
 }
 
 impl Bench {
@@ -240,10 +258,26 @@ impl App {
                     });
                     slot
                 },
+                first_frame_ms: None,
                 marks: vec![("main", started_ms), ("app_new", win::ms_since_process_start())],
                 deadline: Instant::now() + std::time::Duration::from_secs(10),
+                reply: None,
             }),
+            resident_on: false,
+            tray: None,
+            quitting: false,
+            hide_stage: 0,
         };
+        if let Some(server) = args.resident {
+            app.start_resident(&cc.egui_ctx, server);
+        }
+        if args.tray {
+            // Started hidden at sign-in. eframe shows the window after its first
+            // paint regardless, so keep it invisible until it's hidden for real.
+            win::set_transparent(hwnd, true);
+            app.hide_stage = 1;
+            app.warm_player(&cc.egui_ctx);
+        }
         if let Some(pre) = args.prestart {
             let _ = pre.notify.set(cc.egui_ctx.clone());
             app.player_starting = true;
@@ -261,6 +295,119 @@ impl App {
             app.open(&cc.egui_ctx, f);
         }
         app
+    }
+
+    /// Becomes the session's resident pry: listens for launches and adds the
+    /// tray icon. Spec: docs/resident.md.
+    fn start_resident(&mut self, ctx: &egui::Context, server: resident::Server) {
+        let (tx, c, hwnd) = (self.tx.clone(), ctx.clone(), self.hwnd);
+        let listening = server.listen(move |req, reply| {
+            let received = Instant::now();
+            // A hidden eframe window runs no frames, so show it from here.
+            win::show_window(hwnd);
+            let shown = Instant::now();
+            // Only a warm bench waits for an answer; everyone else is told
+            // "ok" at once so the launching process exits right away.
+            let reply = if req.bench_since.is_some() {
+                Some(reply)
+            } else {
+                reply.send("ok");
+                None
+            };
+            let _ = tx.send(Msg::Remote { req, reply, received, shown });
+            c.request_repaint();
+        });
+        if !listening {
+            return;
+        }
+        self.resident_on = true;
+        let (tx, c, hwnd) = (self.tx.clone(), ctx.clone(), self.hwnd);
+        self.tray = resident::Tray::start(move |cmd| {
+            if cmd == resident::TrayCmd::Open {
+                win::show_window(hwnd);
+            }
+            let _ = tx.send(Msg::Tray(cmd));
+            c.request_repaint();
+        });
+    }
+
+    /// Starts libmpv in the background so the next media file opens warm.
+    /// Only for the resident pry, and only while nothing is on screen, so
+    /// opening a text file never waits on it.
+    fn warm_player(&mut self, ctx: &egui::Context) {
+        if self.resident_on && self.player.is_none() && !self.player_starting && self.player_error.is_none() {
+            self.ensure_player(ctx);
+        }
+    }
+
+    /// Ctrl+W or the close button: empty the window, then hide it.
+    fn to_tray(&mut self, ctx: &egui::Context) {
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+        self.open_id += 1;
+        self.content = Content::Empty;
+        self.path = None;
+        self.wave = None;
+        self.wave_for = None;
+        self.pending_media = None;
+        self.pending_page = None;
+        self.opened_as_page = false;
+        self.notice = None;
+        self.convert_open = false;
+        if self.fullscreen {
+            self.toggle_fullscreen(ctx);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title("pry".into()));
+        self.hide_stage = 1;
+        ctx.request_repaint();
+    }
+
+    /// Ctrl+Q, the menu or the tray: really quit.
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        if win::is_visible(self.hwnd) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            // A hidden window gets no frame to close in. Clean up the same
+            // way `on_exit` does, then leave.
+            self.shutdown();
+            std::process::exit(0);
+        }
+    }
+
+    /// Stops conversions (removing their temp files), the page, mpv and the
+    /// tray icon.
+    fn shutdown(&mut self) {
+        self.convert_job = None;
+        self.content = Content::Empty;
+        self.wave = None;
+        self.player = None;
+        self.tray = None;
+    }
+
+    /// Ctrl+W: to the tray when resident, else quit.
+    fn close_window(&mut self, ctx: &egui::Context) {
+        if self.resident_on {
+            self.to_tray(ctx);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn set_resident(&mut self, ctx: &egui::Context, on: bool) {
+        let _ = resident::set_enabled(on);
+        if on && !self.resident_on {
+            if let resident::Claim::Server(s) = resident::claim() {
+                self.start_resident(ctx, s);
+            }
+        } else if !on {
+            self.resident_on = false;
+            self.tray = None;
+            if !win::is_visible(self.hwnd) {
+                self.quit(ctx);
+            }
+        }
     }
 
     fn ensure_player(&mut self, ctx: &egui::Context) {
@@ -404,6 +551,11 @@ impl App {
                     self.player_starting = false;
                     match res {
                         Ok(p) => {
+                            if self.resident_on {
+                                // Keep mpv's video output alive while idle, so a
+                                // video handed to the resident starts as fast as audio.
+                                p.set("force-window", "yes");
+                            }
                             // Anything set before mpv was up. At the defaults
                             // this sends nothing, so first audio isn't touched.
                             if self.settings.looping {
@@ -429,6 +581,38 @@ impl App {
                     self.pending_page = Some((path, mhtml));
                 }
                 Msg::Html(id, e) if id == self.open_id => self.page_event(ctx, e),
+                Msg::Remote { req, reply, received, shown } => {
+                    self.hide_stage = 0;
+                    if let Some(p) = req.path {
+                        self.open(ctx, p);
+                    }
+                    if let (Some(since), Some(reply)) = (req.bench_since, reply) {
+                        // Time from the launching process's creation.
+                        let now_ms = win::now_filetime().saturating_sub(since) as f64 / 10_000.0;
+                        let started_ms = now_ms - received.elapsed().as_secs_f64() * 1000.0;
+                        let b = Bench {
+                            started: received,
+                            started_ms,
+                            frames: 0,
+                            window_ms: Arc::default(),
+                            first_frame_ms: None,
+                            marks: vec![("received", started_ms)],
+                            deadline: Instant::now() + std::time::Duration::from_secs(10),
+                            reply: Some(reply),
+                        };
+                        let _ = b.window_ms.set(b.ms(shown));
+                        self.bench = Some(b);
+                    }
+                    ctx.request_repaint();
+                }
+                Msg::Tray(cmd) => match cmd {
+                    resident::TrayCmd::Open => self.hide_stage = 0,
+                    resident::TrayCmd::ToggleResident => self.set_resident(ctx, !resident::enabled()),
+                    resident::TrayCmd::ToggleAutostart => {
+                        let _ = resident::set_autostart(!resident::autostart());
+                    }
+                    resident::TrayCmd::Quit => self.quit(ctx),
+                },
                 _ => {}
             }
         }
@@ -522,13 +706,14 @@ impl App {
             html::Event::Loaded => {
                 self.page_loaded = true;
                 if let Some(b) = &mut self.bench {
-                    b.marks.push(("page_loaded", win::ms_since_process_start()));
+                    let t = b.ms(Instant::now());
+                    b.marks.push(("page_loaded", t));
                 }
             }
             html::Event::Blocked(url) => self.notice = Some((format!("link not followed: {url}"), Instant::now())),
             html::Event::Open(path) => self.open(ctx, path),
             html::Event::Key(k) => match k {
-                K::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                K::Close => self.close_window(ctx),
                 K::Convert => self.convert_open = !self.convert_open,
                 K::Hex => self.toggle_view_mode(ctx),
                 K::Next => self.step_file(1),
@@ -599,8 +784,11 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::H) {
             self.toggle_view_mode(ctx);
         }
-        if pressed(Modifiers::COMMAND, Key::Q) || pressed(Modifiers::COMMAND, Key::W) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if pressed(Modifiers::COMMAND, Key::Q) {
+            self.quit(ctx);
+        }
+        if pressed(Modifiers::COMMAND, Key::W) {
+            self.close_window(ctx);
         }
         if pressed(Modifiers::COMMAND, Key::ArrowRight) {
             self.step_file(1);
@@ -671,6 +859,8 @@ impl App {
         const HEX: u32 = 6;
         const CONVERT: u32 = 7;
         const QUIT: u32 = 8;
+        const STAY: u32 = 9;
+        const LOGIN: u32 = 10;
         let media = self.is_media() && self.player.is_some();
         let paused = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().paused);
         let looping = self.settings.looping;
@@ -695,6 +885,9 @@ impl App {
             MenuItem::Item { id: FULL, label: "Full screen\tF11", checked: self.fullscreen, enabled: true },
             MenuItem::Separator,
             MenuItem::Item { id: CONVERT, label: "Convert\tCtrl+E", checked: false, enabled: true },
+            MenuItem::Separator,
+            MenuItem::Item { id: STAY, label: "Keep pry in the tray", checked: resident::enabled(), enabled: true },
+            MenuItem::Item { id: LOGIN, label: "Start pry when I sign in", checked: resident::autostart(), enabled: true },
             MenuItem::Item { id: QUIT, label: "Quit\tCtrl+Q", checked: false, enabled: true },
         ];
         match win::popup_menu(self.hwnd, &items) {
@@ -709,7 +902,11 @@ impl App {
             Some(HEX) => self.toggle_view_mode(ctx),
             Some(FULL) => self.toggle_fullscreen(ctx),
             Some(CONVERT) => self.convert_open = !self.convert_open,
-            Some(QUIT) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(QUIT) => self.quit(ctx),
+            Some(STAY) => self.set_resident(ctx, !resident::enabled()),
+            Some(LOGIN) => {
+                let _ = resident::set_autostart(!resident::autostart());
+            }
             _ => {}
         }
     }
@@ -981,12 +1178,18 @@ impl App {
         let Some(b) = &mut self.bench else { return };
         b.frames += 1;
         if b.frames == 1 {
-            b.marks.push(("frame1_end", win::ms_since_process_start()));
+            // End of the first ui pass; the frame is presented right after.
+            let t = b.ms(Instant::now());
+            b.first_frame_ms = Some(t);
+            b.marks.push(("frame1_end", t));
         }
         ctx.request_repaint();
         let state = self.player.as_ref().map(|p| p.state.lock().unwrap().clone());
-        let play_ms = state.as_ref().and_then(|s| s.first_play).map(|t| b.ms(t));
-        let video_ms = state.as_ref().and_then(|s| s.first_video).map(|t| b.ms(t));
+        // Only media has audio and video times; a resident player keeps the
+        // last file's.
+        let media = matches!(self.content, Content::Media);
+        let play_ms = state.as_ref().and_then(|s| s.first_play).filter(|_| media).map(|t| b.ms(t));
+        let video_ms = state.as_ref().and_then(|s| s.first_video).filter(|_| media).map(|t| b.ms(t));
         let window_ms = b.window_ms.get().copied();
         let (view, detail) = match &self.content {
             Content::Empty => ("empty", None),
@@ -1011,16 +1214,25 @@ impl App {
             let num = |v: Option<f64>| v.map_or("null".to_string(), |v| format!("{v:.1}"));
             let text = |v: Option<String>| v.map_or("null".to_string(), |v| format!("{v:?}"));
             let marks: Vec<String> = b.marks.iter().map(|(k, v)| format!("\"{k}\": {v:.1}")).collect();
-            println!(
-                "{{\"window_ms\": {}, \"first_audio_ms\": {}, \"first_video_ms\": {}, \"view\": \"{}\", \"detail\": {}, \"marks\": {{{}}}}}",
+            let json = format!(
+                "{{\"mode\": \"{}\", \"window_ms\": {}, \"first_frame_ms\": {}, \"first_audio_ms\": {}, \"first_video_ms\": {}, \"view\": \"{}\", \"detail\": {}, \"marks\": {{{}}}}}",
+                if b.reply.is_some() { "warm" } else { "cold" },
                 num(window_ms),
+                num(b.first_frame_ms),
                 num(play_ms),
                 num(video_ms),
                 view,
                 text(detail.or(self.player_error.clone())),
                 marks.join(", ")
             );
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            match b.reply.take() {
+                // Warm: answer the launching process and stay resident.
+                Some(reply) => reply.send(&json),
+                None => {
+                    println!("{json}");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
             self.bench = None;
         }
     }
@@ -1031,9 +1243,25 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 1.0]
     }
 
+    /// Runs every frame, and also while the window is hidden in the tray, so
+    /// launches and tray commands are handled either way.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_messages(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_messages(&ctx);
+        if self.hide_stage == 2 {
+            self.hide_stage = 0;
+            win::hide_window(self.hwnd);
+            win::set_transparent(self.hwnd, false);
+            self.warm_player(&ctx);
+        }
+        // The close button: to the tray when resident.
+        if self.resident_on && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.to_tray(&ctx);
+        }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(first) = dropped.into_iter().next() {
@@ -1085,13 +1313,15 @@ impl eframe::App for App {
         }
         self.place_video(&ctx, content);
         self.bench_tick(&ctx);
+        if self.hide_stage == 1 {
+            // This empty frame is what the window shows next time; hide on
+            // the next pass, once it has been presented.
+            self.hide_stage = 2;
+            ctx.request_repaint();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Stops a running conversion and removes its temp file.
-        self.convert_job = None;
-        self.content = Content::Empty;
-        self.wave = None;
-        self.player = None;
+        self.shutdown();
     }
 }
