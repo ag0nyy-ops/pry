@@ -56,6 +56,10 @@ Follow [docs/converter.md](../docs/converter.md). The macOS build already bundle
 - "show in folder" is `NSWorkspace.activateFileViewerSelecting`.
 - Spawn with `Process` and an arguments array, never `/bin/sh -c`.
 
+### Image viewer (v0.4)
+
+Follow [docs/image-viewer.md](../docs/image-viewer.md). Use ImageIO (`CGImageSourceCreateThumbnailAtIndex` with `kCGImageSourceCreateThumbnailWithTransform` for orientation, and `kCGImageSourceThumbnailMaxPixelSize` = 8192 for the cap), which covers HEIC, AVIF, RAW and JPEG XL natively. Fall back to the same Rust-equivalent formats (tga, exr, qoi, netpbm) only if ImageIO can't read them.
+
 ### Roadmap (same as Windows)
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:

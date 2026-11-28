@@ -28,6 +28,8 @@ BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes. Pin a dated `a
 | `wry` | 0.58 | Apache-2.0 OR MIT | https://github.com/tauri-apps/wry | hosts WebView2 in a child window |
 | `webview2-com`, `webview2-com-sys` | 0.39 | MIT (the Rust bindings) | https://github.com/wravery/webview2-rs | WebView2 COM interfaces |
 | `WebView2LoaderStatic.lib` | shipped inside `webview2-com-sys` 0.39 | **Microsoft's WebView2 SDK license, not MIT** (not yet checked line by line) | Microsoft.Web.WebView2 NuGet package | statically linked; finds the system's WebView2 runtime |
+| `image` (image viewer, v0.4) | 0.25 | MIT OR Apache-2.0 | https://github.com/image-rs/image | decodes tga, hdr, exr, qoi, netpbm (and fallbacks); encodes png, jpg, webp for the converter |
+| `windows` | 0.62 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs | Windows Imaging Component bindings (the codecs themselves are the OS's) |
 | Microsoft Edge WebView2 Runtime | the user's own (Evergreen, part of Windows 11) | Microsoft | preinstalled | renders pages; pry doesn't ship it |
 
 ### License notes (read before any release)
