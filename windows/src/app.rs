@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId,
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::actions::{self, Set, Settings};
+use crate::convert;
 use crate::detect::{self, Kind};
 use crate::html;
 use crate::mpv::Player;
@@ -66,6 +67,8 @@ pub struct App {
     fullscreen: bool,
     /// Loop, speed, zoom and hex width: the bar's quick actions.
     settings: Settings,
+    /// The current or last conversion. It outlives switching files.
+    convert_job: Option<convert::Job>,
     /// The open file is a page, even while its source or hex is shown.
     opened_as_page: bool,
     page_loaded: bool,
@@ -196,6 +199,9 @@ impl App {
         visuals.panel_fill = Color32::BLACK;
         visuals.window_fill = Color32::BLACK;
         visuals.override_text_color = Some(Color32::from_gray(225));
+        // Square tooltips and menus, like the rest of the window.
+        visuals.window_corner_radius = egui::CornerRadius::ZERO;
+        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
         cc.egui_ctx.set_visuals(visuals);
 
         let (tx, rx) = channel();
@@ -217,6 +223,7 @@ impl App {
             convert_open: false,
             fullscreen: false,
             settings: Settings::default(),
+            convert_job: None,
             opened_as_page: false,
             page_loaded: false,
             pending_page: None,
@@ -799,17 +806,111 @@ impl App {
         }
     }
 
+    /// The converter row under the bar (v0.3). Spec: docs/converter.md.
     fn convert_panel(&mut self, ui: &mut egui::Ui, rect: Rect) -> f32 {
+        enum Do {
+            Nothing,
+            Start(convert::Target),
+            Cancel,
+            Show(PathBuf),
+            Clear,
+        }
         let h = 34.0;
         let r = Rect::from_min_size(rect.min, Vec2::new(rect.width(), h));
-        ui.painter().text(
-            r.left_center() + Vec2::new(12.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            "The converter isn't in this build yet. It arrives in v0.3.",
-            FontId::proportional(13.0),
-            Color32::from_gray(150),
-        );
+        let mut row = BarRow { x: r.min.x + 12.0, rect: r };
+        let mut action = Do::Nothing;
+        if let Some(job) = &self.convert_job {
+            let state = job.state();
+            let src = job.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let ext = job.target.ext();
+            match &state {
+                convert::State::Probing | convert::State::Running { .. } => {
+                    let pct = state.fraction().map(|f| format!("  {}%", (f * 100.0) as i32)).unwrap_or_default();
+                    row.item(ui, "conv-what", &format!("converting {src} to .{ext}{pct}"), Item::Label);
+                    if row.item(ui, "conv-cancel", "cancel", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Cancel;
+                    }
+                    // Progress as a white hairline filling the panel's bottom edge.
+                    if let Some(f) = state.fraction() {
+                        let x = r.min.x + r.width() * f;
+                        ui.painter().hline(r.min.x..=x, r.max.y - 1.0, egui::Stroke::new(2.0, Color32::WHITE));
+                    }
+                }
+                convert::State::Finished(p) => {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    row.item(ui, "conv-saved-l", "saved", Item::Label);
+                    row.item(ui, "conv-saved", &name, Item::Value);
+                    row.gap();
+                    if row.item(ui, "conv-show", "show in folder", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Show(p.clone());
+                    }
+                    if row.item(ui, "conv-done", "done", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Clear;
+                    }
+                }
+                convert::State::Failed(e) => {
+                    row.item(ui, "conv-err", &format!("couldn't convert {src} to .{ext}: {e}"), Item::Value);
+                    if row.item(ui, "conv-ok", "ok", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Clear;
+                    }
+                }
+                convert::State::Cancelled => {
+                    row.item(ui, "conv-x", "cancelled, nothing was saved", Item::Label);
+                    if row.item(ui, "conv-ok", "ok", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Clear;
+                    }
+                }
+            }
+        } else if self.is_media() && self.path.is_some() {
+            let has_video = self.player.as_ref().is_some_and(|p| {
+                let s = p.state.lock().unwrap();
+                s.loaded && s.has_video
+            });
+            row.item(ui, "conv-to", "to", Item::Label);
+            if has_video {
+                for &t in convert::VIDEO_TARGETS {
+                    let resp = row.item(ui, &format!("conv-{}", t.ext()), t.ext(), Item::Button { active: false, enabled: true });
+                    if resp.on_hover_text(t.describe()).clicked() {
+                        action = Do::Start(t);
+                    }
+                }
+                row.gap();
+                row.item(ui, "conv-audio", "audio only", Item::Label);
+            }
+            for &t in convert::AUDIO_TARGETS {
+                let resp = row.item(ui, &format!("conv-{}", t.ext()), t.ext(), Item::Button { active: false, enabled: true });
+                if resp.on_hover_text(t.describe()).clicked() {
+                    action = Do::Start(t);
+                }
+            }
+            row.gap();
+            row.item(ui, "conv-where", "saved next to the file", Item::Label);
+        } else {
+            row.item(ui, "conv-none", "pry converts audio and video. Other files get converters along with their viewers.", Item::Label);
+        }
         ui.painter().hline(r.x_range(), r.max.y - 0.5, egui::Stroke::new(1.0, Color32::from_gray(28)));
+        match action {
+            Do::Nothing => {}
+            Do::Start(t) => {
+                if let Some(src) = self.path.clone() {
+                    let c = ui.ctx().clone();
+                    self.convert_job = Some(convert::Job::start(
+                        &src,
+                        t,
+                        system::find_tool("ffmpeg.exe"),
+                        system::find_tool("ffprobe.exe"),
+                        move || c.request_repaint(),
+                    ));
+                }
+            }
+            Do::Cancel => {
+                if let Some(j) = &self.convert_job {
+                    j.cancel();
+                }
+            }
+            Do::Show(p) => convert::show_in_folder(&p),
+            Do::Clear => self.convert_job = None,
+        }
         h
     }
 
@@ -987,6 +1088,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stops a running conversion and removes its temp file.
+        self.convert_job = None;
         self.content = Content::Empty;
         self.wave = None;
         self.player = None;
