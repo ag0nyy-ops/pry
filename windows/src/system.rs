@@ -120,6 +120,8 @@ pub fn unregister() -> std::io::Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(APP_KEY);
     let _ = hkcu.delete_subkey_all(r"Software\Classes\pry.file");
+    // Resident-mode settings and the sign-in entry, if pry made one.
+    crate::resident::forget();
     for ext in OPEN_WITH {
         if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"Software\Classes\.{ext}\OpenWithProgids"), KEY_ALL_ACCESS) {
             let _ = k.delete_value("pry.file");

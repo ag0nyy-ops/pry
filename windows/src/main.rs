@@ -9,6 +9,7 @@ mod convert;
 mod detect;
 mod html;
 mod mpv;
+mod resident;
 #[cfg_attr(not(test), allow(dead_code))]
 mod safepath;
 mod system;
@@ -24,12 +25,19 @@ const USAGE: &str = "pry [file]
   --register       add pry to \"Open with\" for this user (defaults stay as they are)
   --unregister     remove it again
   --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>
-                   convert next to the source (never overwrites), print progress, then exit";
+                   convert next to the source (never overwrites), print progress, then exit
+  --tray           start hidden in the tray (resident mode, used at sign-in)
+  --bench-warm [file]
+                   time a hand-off to the resident pry, print JSON, then exit";
 
 pub struct Args {
     pub file: Option<PathBuf>,
     pub bench: bool,
     pub prestart: Option<Prestart>,
+    /// Set when this process is the resident pry for the session.
+    pub resident: Option<resident::Server>,
+    /// Start hidden in the tray (sign-in autostart).
+    pub tray: bool,
 }
 
 /// libmpv started from `main`, in parallel with window and GL setup, which
@@ -150,10 +158,13 @@ fn main() {
         attach_console();
         std::process::exit(convert_cli(&argv[1..]));
     }
-    let mut args = Args { file: None, bench: false, prestart: None };
+    let mut args = Args { file: None, bench: false, prestart: None, resident: None, tray: false };
+    let mut bench_warm = false;
     for a in argv {
         match a.to_str() {
             Some("--bench") => args.bench = true,
+            Some("--bench-warm") => bench_warm = true,
+            Some("--tray") => args.tray = true,
             Some("--register") | Some("--unregister") => {
                 attach_console();
                 let res = if a == "--register" { system::register() } else { system::unregister() };
@@ -177,6 +188,45 @@ fn main() {
     if args.bench {
         attach_console();
     }
+
+    // Resident mode: hand the file to the pry already running, if there is
+    // one, before anything heavy happens in this process.
+    let request = |since: Option<u64>| resident::Request {
+        path: args.file.as_ref().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())),
+        bench_since: since,
+    };
+    if bench_warm {
+        attach_console();
+        match resident::hand_off(&request(Some(win::process_created_filetime())), 1000) {
+            resident::HandOff::Done(json) => println!("{json}"),
+            resident::HandOff::NoServer => {
+                eprintln!("no resident pry is running; start one with `pry --tray`");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // --bench always measures a cold start, and never stays resident.
+    if !args.bench && resident::enabled() {
+        let req = request(None);
+        if let resident::HandOff::Done(_) = resident::hand_off(&req, 0) {
+            return;
+        }
+        match resident::claim() {
+            resident::Claim::Server(s) => args.resident = Some(s),
+            // Another pry is becoming resident right now: give it the file.
+            resident::Claim::Busy => {
+                if let resident::HandOff::Done(_) = resident::hand_off(&req, 3000) {
+                    return;
+                }
+            }
+            resident::Claim::Unavailable => {}
+        }
+    }
+    if args.tray && args.resident.is_none() {
+        // Started at sign-in, but pry is already resident or turned off.
+        return;
+    }
     args.prestart = args.file.clone().map(prestart);
 
     let title = args
@@ -191,6 +241,8 @@ fn main() {
             .with_inner_size([960.0, 600.0])
             .with_min_inner_size([320.0, 200.0])
             .with_drag_and_drop(true)
+            // `--tray` (sign-in) starts hidden: window and GPU ready, nothing shown.
+            .with_visible(!args.tray)
             .with_icon(Arc::new(icon())),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
