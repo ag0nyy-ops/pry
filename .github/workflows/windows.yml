@@ -81,7 +81,7 @@ jobs:
             Write-Host "$f $json"
             $r = $json | ConvertFrom-Json
             $rows += [pscustomobject]@{ file = $f; window_ms = $r.window_ms; first_audio_ms = $r.first_audio_ms; first_video_ms = $r.first_video_ms; view = $r.view }
-            if ($null -eq $r.window_ms) { Write-Host "::error::$f: window never became visible" ; exit 1 }
+            if ($null -eq $r.window_ms) { Write-Host "::error::${f}: window never became visible" ; exit 1 }
             foreach ($k in $targets.Keys) {
               if ($r.$k -and $r.$k -gt $targets[$k]) {
                 Write-Host "::warning::$f $k = $($r.$k) ms, target $($targets[$k]) ms (software GL on a shared runner is slower than real hardware)"
