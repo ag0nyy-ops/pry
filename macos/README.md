@@ -60,7 +60,7 @@ Follow [docs/converter.md](../docs/converter.md). The macOS build already bundle
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:
 
-- **Resident mode:** macOS apps already stay running after their last window closes, and Launch Services routes Open With to the running instance (`application(_:open:)`), so no pipe is needed. Keep VLCKit and the Metal or GL context alive. Use a menu bar extra in place of the tray, with "Quit pry" and a setting to turn it off. Autostart through `SMAppService.mainApp`, off by default. Same target: under 50 ms to first frame, warm.
+- **Resident mode** (built on Windows, spec in [docs/resident.md](../docs/resident.md)): macOS apps already stay running after their last window closes, and Launch Services routes Open With to the running instance (`application(_:open:)`), so no pipe is needed. Keep VLCKit and the Metal or GL context alive. Use a menu bar extra in place of the tray, with "Quit pry" and a setting to turn it off. Autostart through `SMAppService.mainApp`, off by default. Same target: under 50 ms to first frame, warm.
 - **v0.4 compressing:** zip, 7z (optional AES-256), tar, tar.gz, tar.xz, tar.zst, tar.bz2. "Compress with pry" as a Finder Quick Action or Services menu entry, not a system-wide default. rar stays extract-only.
 - **v0.7 code editor:** tree-sitter coloring, syntax errors only (no LSP, linting, extensions, autocomplete, file tree or tabs), find/replace, go to line, undo, atomic save (`FileManager.replaceItemAt`), read-only by default with ⌘⇧E to edit (⌘E stays convert). Files over 50 MB open read-only with no coloring. A rope buffer to match ropey.
 

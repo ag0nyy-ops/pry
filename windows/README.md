@@ -11,7 +11,11 @@ pry.exe --register      add pry to "Open with" for your user (your default apps 
 pry.exe --unregister    remove it again
 pry.exe --bench file    print timings as JSON, then exit
 pry.exe --convert file mp3    convert next to the file (never overwrites), then exit
+pry.exe --tray          start hidden in the tray (what "Start pry when I sign in" runs)
+pry.exe --bench-warm file     time a hand-off to the pry already in the tray
 ```
+
+**Resident mode** (on by default): the first pry stays in the tray after you close its window, and every later file opens in that same window in about 20 ms. Ctrl+Q or the tray's "Quit pry" really quits. Turn it off with "Keep pry in the tray" in the tray menu or the right-click menu. Spec: [docs/resident.md](../docs/resident.md).
 
 Drag a file onto the window to open it. Right-click anywhere (or press F10) for the menu.
 
@@ -29,7 +33,8 @@ The top bar has quick actions that follow what's open: loop and speed for audio 
 | Ctrl+H | switch between text and hex view |
 | Ctrl+E or `convert` | converter: audio and video to mp4, webm, mp3, m4a, opus, flac or wav, saved next to the file |
 | F11, double-click video | full screen (Esc leaves) |
-| Ctrl+Q, Ctrl+W | quit |
+| Ctrl+W, close button | close (to the tray when resident) |
+| Ctrl+Q | quit |
 | Wheel, PgUp/PgDn, Home/End, arrows | scroll text and hex |
 
 Click or drag on the waveform to seek.

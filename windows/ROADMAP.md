@@ -11,8 +11,9 @@ What's built, what's next, and the decisions already made for later versions, so
 | — | quick actions in the bar: loop and speed, zoom, bytes per row | [docs/quick-actions.md](../docs/quick-actions.md) |
 | v0.2 | HTML viewer: html, htm, xhtml, svg, mht, mhtml. Scripts off, no network | [docs/html-viewer.md](../docs/html-viewer.md) |
 | v0.3 | converter: audio and video to mp4, webm, mp3, m4a, opus, flac, wav | [docs/converter.md](../docs/converter.md) |
+| — | resident mode: about 20 ms warm from launch to first frame | [docs/resident.md](../docs/resident.md) |
 
-## Next: resident mode
+## Resident mode (built, as asked)
 
 Opening a file costs about 200–300 ms cold (most of it creating the OpenGL context, see the README's speed notes). Resident mode removes that for every launch after the first:
 
