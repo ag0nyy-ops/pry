@@ -1,6 +1,6 @@
 # pry
 
-Open source. Native apps for macOS and Windows.
+A fast file opener and converter for the files your computer's built-in apps can't open: odd audio and video formats first, with a text or hex view for everything else. Native apps for macOS and Windows. Open source.
 
 | Platform | Folder |
 |----------|--------|

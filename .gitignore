@@ -25,6 +25,8 @@ xcuserdata/
 
 # Third-party binaries: fetched at build time, attached only to releases
 macos/Vendor/
+# Test samples: generated or downloaded at test time
+macos/Samples/
 *.dylib
 *.dmg
 
