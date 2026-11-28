@@ -47,6 +47,15 @@ Follow [docs/html-viewer.md](../docs/html-viewer.md), with WKWebView:
 - Create the web view only when a page opens, after the window is up (the same rule as `libPryMedia.dylib`).
 - ⌘W, ⌘E, ⌘H, ⌘] / ⌘[ and zoom must still reach pry while the page is first responder. Handle them in `performKeyEquivalent` before the web view sees them.
 
+### Converter (v0.3)
+
+Follow [docs/converter.md](../docs/converter.md). The macOS build already bundles an LGPL ffmpeg for the waveform, so it can use the same argument lists, with these differences:
+
+- H.264: `h264_videotoolbox` (Apple's encoder) in place of `h264_mf`. Use `-b:v` from the same formula, and no `-pix_fmt nv12` (VideoToolbox negotiates its own).
+- Check that the bundled LGPL build has `libmp3lame`, `libopus` and `libvpx-vp9`. If one is missing, hide that target rather than fail on click.
+- "show in folder" is `NSWorkspace.activateFileViewerSelecting`.
+- Spawn with `Process` and an arguments array, never `/bin/sh -c`.
+
 ## Building
 
 ```sh
