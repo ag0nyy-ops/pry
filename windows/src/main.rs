@@ -9,6 +9,7 @@ mod convert;
 mod detect;
 mod html;
 mod mpv;
+mod picture;
 mod resident;
 #[cfg_attr(not(test), allow(dead_code))]
 mod safepath;
@@ -24,7 +25,7 @@ const USAGE: &str = "pry [file]
   --bench [file]   print window and first-audio timings as JSON, then exit
   --register       add pry to \"Open with\" for this user (defaults stay as they are)
   --unregister     remove it again
-  --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>
+  --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav|png|jpg|webp>
                    convert next to the source (never overwrites), print progress, then exit
   --tray           start hidden in the tray (resident mode, used at sign-in)
   --bench-warm [file]
@@ -106,11 +107,11 @@ fn icon() -> eframe::egui::IconData {
 /// scripts and for testing. Returns the exit code.
 fn convert_cli(rest: &[std::ffi::OsString]) -> i32 {
     let (Some(file), Some(target)) = (rest.first(), rest.get(1).and_then(|t| t.to_str())) else {
-        eprintln!("usage: pry --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>");
+        eprintln!("usage: pry --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav|png|jpg|webp>");
         return 2;
     };
     let Some(target) = convert::Target::parse(target) else {
-        eprintln!("unknown target '{target}'. Use one of: mp4 webm mp3 m4a opus flac wav");
+        eprintln!("unknown target '{target}'. Use one of: mp4 webm mp3 m4a opus flac wav png jpg webp");
         return 2;
     };
     let (tx, rx) = std::sync::mpsc::channel();
