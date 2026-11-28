@@ -1,0 +1,151 @@
+// pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// chunks_exact reads clearer than as_chunks for byte pairs.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
+mod app;
+mod detect;
+mod mpv;
+#[cfg_attr(not(test), allow(dead_code))]
+mod safepath;
+mod system;
+mod viewer;
+mod waveform;
+mod win;
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+const USAGE: &str = "pry [file]
+  --bench [file]   print window and first-audio timings as JSON, then exit
+  --register       add pry to \"Open with\" for this user (defaults stay as they are)
+  --unregister     remove it again";
+
+pub struct Args {
+    pub file: Option<PathBuf>,
+    pub bench: bool,
+    pub prestart: Option<Prestart>,
+}
+
+/// libmpv started from `main`, in parallel with window and GL setup, which
+/// takes ~250 ms on its own. Files that can only be audio start playing here.
+pub struct Prestart {
+    pub player: std::thread::JoinHandle<Option<Result<mpv::Player, String>>>,
+    pub notify: Arc<OnceLock<eframe::egui::Context>>,
+}
+
+fn prestart(path: PathBuf) -> Prestart {
+    let notify: Arc<OnceLock<eframe::egui::Context>> = Arc::default();
+    let n = notify.clone();
+    let player = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut head = Vec::with_capacity(detect::HEAD_LEN);
+        std::fs::File::open(&path).and_then(|f| f.take(detect::HEAD_LEN as u64).read_to_end(&mut head)).ok()?;
+        let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let found = detect::detect(&head, &ext);
+        let detect::Kind::Media { audio_hint } = found.kind else { return None };
+        let dll = match system::find_tool("libmpv-2.dll") {
+            Some(d) => d,
+            None => return Some(Err("libmpv-2.dll not found next to pry.exe".into())),
+        };
+        let res = mpv::Player::start(&dll, None, move || {
+            if let Some(c) = n.get() {
+                c.request_repaint();
+            }
+        });
+        // Start playing now. Video decodes into a null output until the
+        // window hands mpv its child window (set_wid swaps the output).
+        let _ = audio_hint;
+        if let Ok(p) = &res {
+            let _ = p.load_audio_first(&path);
+        }
+        Some(res)
+    });
+    Prestart { player, notify }
+}
+
+fn attach_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+    }
+    // A GUI-subsystem exe has no console; borrow the parent's for CLI output.
+    unsafe { AttachConsole(u32::MAX) };
+}
+
+/// A white ring on transparent, drawn in code so startup decodes no image.
+fn icon() -> eframe::egui::IconData {
+    const N: u32 = 32;
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+            let d = (dx * dx + dy * dy).sqrt();
+            // Ring between radius 9 and 14, with a soft 1px edge.
+            let a = (1.0 - (d - 14.0).max(9.0 - d).max(0.0)).clamp(0.0, 1.0);
+            rgba.extend_from_slice(&[255, 255, 255, (a * 255.0) as u8]);
+        }
+    }
+    eframe::egui::IconData { rgba, width: N, height: N }
+}
+
+fn main() {
+    let started = std::time::Instant::now();
+    let started_ms = win::ms_since_process_start();
+
+    let mut args = Args { file: None, bench: false, prestart: None };
+    for a in std::env::args_os().skip(1) {
+        match a.to_str() {
+            Some("--bench") => args.bench = true,
+            Some("--register") | Some("--unregister") => {
+                attach_console();
+                let res = if a == "--register" { system::register() } else { system::unregister() };
+                match res {
+                    Ok(()) => println!("done"),
+                    Err(e) => {
+                        eprintln!("failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            Some("--help") | Some("-h") => {
+                attach_console();
+                println!("{USAGE}");
+                return;
+            }
+            _ => args.file = Some(PathBuf::from(a)),
+        }
+    }
+    if args.bench {
+        attach_console();
+    }
+    args.prestart = args.file.clone().map(prestart);
+
+    let title = args
+        .file
+        .as_ref()
+        .and_then(|f| f.file_name())
+        .map(|n| format!("{} - pry", n.to_string_lossy()))
+        .unwrap_or_else(|| "pry".into());
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([960.0, 600.0])
+            .with_min_inner_size([320.0, 200.0])
+            .with_drag_and_drop(true)
+            .with_icon(Arc::new(icon())),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let res = eframe::run_native(
+        "pry",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, args, started, started_ms)))),
+    );
+    if let Err(e) = res {
+        attach_console();
+        eprintln!("pry couldn't open a window: {e}");
+        std::process::exit(2);
+    }
+}

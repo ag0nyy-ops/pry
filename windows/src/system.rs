@@ -1,0 +1,167 @@
+// pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+//! Finding bundled tools, folder navigation, and "Open with" registration.
+
+use std::path::{Path, PathBuf};
+
+/// Looks for a bundled binary: next to pry.exe, then in `windows/vendor/`
+/// for dev builds, then on PATH.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let mut candidates = vec![dir.join(name)];
+    // target/{debug,release}/pry.exe -> windows/vendor/
+    if let Some(root) = dir.parent().and_then(Path::parent) {
+        candidates.push(root.join("vendor").join(name));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|p| p.join(name)));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// The file before or after `current` in its folder, in natural order.
+/// Runs on a worker thread; directory listing is file IO.
+pub fn neighbour(current: &Path, step: i32) -> Option<PathBuf> {
+    let dir = current.parent()?;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|e| e.path())
+        .collect();
+    if files.len() < 2 {
+        return None;
+    }
+    files.sort_by(|a, b| natural_cmp(&name_of(a), &name_of(b)));
+    let me = name_of(current);
+    let i = files.iter().position(|p| name_of(p) == me)? as i64;
+    let n = files.len() as i64;
+    Some(files[((i + step as i64) % n + n) as usize % n as usize].clone())
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// "track2" before "track10".
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        match (a.first(), b.first()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, _) => return std::cmp::Ordering::Less,
+            (_, None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let da = a.iter().take_while(|c| c.is_ascii_digit()).count();
+                let db = b.iter().take_while(|c| c.is_ascii_digit()).count();
+                let na = std::str::from_utf8(&a[..da]).unwrap().trim_start_matches('0');
+                let nb = std::str::from_utf8(&b[..db]).unwrap().trim_start_matches('0');
+                let ord = na.len().cmp(&nb.len()).then(na.cmp(nb));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                a = &a[da..];
+                b = &b[db..];
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(y);
+                }
+                a = &a[1..];
+                b = &b[1..];
+            }
+        }
+    }
+}
+
+/// Every extension pry offers itself for in "Open with". The list matches
+/// what v0.1 actually opens well: media, text and code.
+pub const OPEN_WITH: &[&str] = &[
+    "ogg", "oga", "opus", "spx", "mka", "weba", "wma", "ape", "wv", "tta", "tak", "mpc", "ac3", "eac3", "dts", "amr",
+    "dsf", "dff", "mod", "xm", "s3m", "it", "mp3", "wav", "flac", "aac", "m4a", "m4b", "aif", "aiff", "caf", "au",
+    "mkv", "mk3d", "webm", "avi", "flv", "f4v", "wmv", "asf", "ogv", "ogm", "vob", "mpg", "mpeg", "m2v", "m2ts", "mts",
+    "ts", "rm", "rmvb", "divx", "mxf", "nut", "ivf", "y4m", "dv", "wtv", "nsv", "amv", "mp4", "m4v", "mov", "3gp",
+    "3g2", "txt", "md", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
+    "srt", "ass", "ssa", "vtt",
+];
+
+const APP_KEY: &str = r"Software\Classes\Applications\pry.exe";
+
+/// Adds pry to "Open with" for the current user. Never touches the default
+/// app for any extension: it only adds `OpenWithProgids` entries and an
+/// `Applications\pry.exe` key, which Windows lists but does not select.
+pub fn register() -> std::io::Result<()> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let exe = std::env::current_exe()?;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (app, _) = hkcu.create_subkey(APP_KEY)?;
+    app.set_value("FriendlyAppName", &"pry")?;
+    let (cmd, _) = app.create_subkey(r"shell\open\command")?;
+    cmd.set_value("", &format!("\"{}\" \"%1\"", exe.display()))?;
+    let (types, _) = app.create_subkey("SupportedTypes")?;
+    let (progid, _) = hkcu.create_subkey(r"Software\Classes\pry.file")?;
+    progid.set_value("", &"pry")?;
+    progid.set_value("FriendlyTypeName", &"File (pry)")?;
+    let (pcmd, _) = progid.create_subkey(r"shell\open\command")?;
+    pcmd.set_value("", &format!("\"{}\" \"%1\"", exe.display()))?;
+    for ext in OPEN_WITH {
+        types.set_value(format!(".{ext}"), &"")?;
+        let (k, _) = hkcu.create_subkey(format!(r"Software\Classes\.{ext}\OpenWithProgids"))?;
+        k.set_value("pry.file", &"")?;
+    }
+    notify_shell();
+    Ok(())
+}
+
+pub fn unregister() -> std::io::Result<()> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let _ = hkcu.delete_subkey_all(APP_KEY);
+    let _ = hkcu.delete_subkey_all(r"Software\Classes\pry.file");
+    for ext in OPEN_WITH {
+        if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"Software\Classes\.{ext}\OpenWithProgids"), KEY_ALL_ACCESS) {
+            let _ = k.delete_value("pry.file");
+        }
+    }
+    notify_shell();
+    Ok(())
+}
+
+fn notify_shell() {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(event: i32, flags: u32, a: *const std::ffi::c_void, b: *const std::ffi::c_void);
+    }
+    // SHCNE_ASSOCCHANGED, SHCNF_IDLIST
+    unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["track10.mp3", "track2.mp3", "Track1.mp3", "a.txt", "track02b.mp3"];
+        v.sort_by(|a, b| natural_cmp(&a.to_lowercase(), &b.to_lowercase()));
+        assert_eq!(v, ["a.txt", "Track1.mp3", "track2.mp3", "track02b.mp3", "track10.mp3"]);
+    }
+
+    #[test]
+    fn neighbour_wraps() {
+        let dir = std::env::temp_dir().join(format!("pry-nb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["1.txt", "2.txt", "10.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let next = neighbour(&dir.join("2.txt"), 1).unwrap();
+        assert_eq!(next.file_name().unwrap(), "10.txt");
+        let wrap = neighbour(&dir.join("10.txt"), 1).unwrap();
+        assert_eq!(wrap.file_name().unwrap(), "1.txt");
+        let prev = neighbour(&dir.join("1.txt"), -1).unwrap();
+        assert_eq!(prev.file_name().unwrap(), "10.txt");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

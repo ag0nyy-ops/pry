@@ -1,0 +1,649 @@
+// pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+//! The window: a black tab bar with `convert`, and the content below it.
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::detect::{self, Kind};
+use crate::mpv::Player;
+use crate::viewer::{Mode, Source, Viewer};
+use crate::waveform::Waveform;
+use crate::win::{self, MenuItem, VideoHost};
+use crate::{system, Args};
+
+const BAR_H: f32 = 30.0;
+const SEEK_STEP: f64 = 5.0;
+const VOLUME_STEP: f64 = 5.0;
+
+enum Msg {
+    Detected { path: PathBuf, id: u64 },
+    View { id: u64, src: std::io::Result<Source>, mode: Mode, banner: Option<String> },
+    Player(Result<Player, String>),
+    NoPrestart,
+    Neighbour(Option<PathBuf>),
+}
+
+enum Content {
+    Empty,
+    Loading,
+    Media,
+    View(Viewer),
+}
+
+pub struct App {
+    hwnd: isize,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    path: Option<PathBuf>,
+    /// Bumped on every open, so late results for an old file are dropped.
+    open_id: u64,
+    content: Content,
+    player: Option<Player>,
+    player_starting: bool,
+    player_error: Option<String>,
+    /// mpv has our video child window. A prestarted player only gets it once
+    /// the main window is visible: handing it over earlier makes mpv set up
+    /// its renderer during our first frame and delays the window ~200 ms.
+    wid_given: bool,
+    pending_media: Option<PathBuf>,
+    video: Option<VideoHost>,
+    wave: Option<Waveform>,
+    wave_for: Option<PathBuf>,
+    convert_open: bool,
+    fullscreen: bool,
+    bench: Option<Bench>,
+}
+
+struct Bench {
+    started: Instant,
+    started_ms: f64,
+    frames: u32,
+    window_ms: Arc<OnceLock<f64>>,
+    marks: Vec<(&'static str, f64)>,
+    deadline: Instant,
+}
+
+impl Bench {
+    fn ms(&self, t: Instant) -> f64 {
+        self.started_ms + t.duration_since(self.started).as_secs_f64() * 1000.0
+    }
+}
+
+fn system_fonts() -> FontDefinitions {
+    let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts");
+    let mut fonts = FontDefinitions::empty();
+    let mut load = |key: &str, files: &[&str]| {
+        for f in files {
+            if let Ok(bytes) = std::fs::read(dir.join(f)) {
+                fonts.font_data.insert(key.into(), FontData::from_owned(bytes).into());
+                return true;
+            }
+        }
+        false
+    };
+    let ui = load("ui", &["segoeui.ttf", "arial.ttf"]);
+    let mono = load("mono", &["consola.ttf", "cour.ttf"]);
+    let ui_key = if ui { "ui" } else { "mono" };
+    let mono_key = if mono { "mono" } else { "ui" };
+    fonts.families.insert(FontFamily::Proportional, vec![ui_key.into(), mono_key.into()]);
+    fonts.families.insert(FontFamily::Monospace, vec![mono_key.into(), ui_key.into()]);
+    if !ui && !mono {
+        // No system fonts readable at all: fall back to egui's built-in ones
+        // rather than panicking.
+        return FontDefinitions::default();
+    }
+    fonts
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, args: Args, started: Instant, started_ms: f64) -> App {
+        let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => 0,
+        };
+        win::style_main_window(hwnd);
+        cc.egui_ctx.set_fonts(system_fonts());
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::BLACK;
+        visuals.window_fill = Color32::BLACK;
+        visuals.override_text_color = Some(Color32::from_gray(225));
+        cc.egui_ctx.set_visuals(visuals);
+
+        let (tx, rx) = channel();
+        let mut app = App {
+            hwnd,
+            tx,
+            rx,
+            path: None,
+            open_id: 0,
+            content: Content::Empty,
+            player: None,
+            player_starting: false,
+            player_error: None,
+            wid_given: false,
+            pending_media: None,
+            video: VideoHost::new(hwnd),
+            wave: None,
+            wave_for: None,
+            convert_open: false,
+            fullscreen: false,
+            bench: args.bench.then(|| Bench {
+                started,
+                started_ms,
+                frames: 0,
+                window_ms: {
+                    let slot: Arc<OnceLock<f64>> = Arc::default();
+                    let (s, h) = (slot.clone(), hwnd);
+                    std::thread::spawn(move || {
+                        let _ = s.set(win::wait_visible(h));
+                    });
+                    slot
+                },
+                marks: vec![("main", started_ms), ("app_new", win::ms_since_process_start())],
+                deadline: Instant::now() + std::time::Duration::from_secs(10),
+            }),
+        };
+        if let Some(pre) = args.prestart {
+            let _ = pre.notify.set(cc.egui_ctx.clone());
+            app.player_starting = true;
+            let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || {
+                let msg = match pre.player.join().ok().flatten() {
+                    Some(res) => Msg::Player(res),
+                    None => Msg::NoPrestart,
+                };
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            });
+        }
+        if let Some(f) = args.file {
+            app.open(&cc.egui_ctx, f);
+        }
+        app
+    }
+
+    fn ensure_player(&mut self, ctx: &egui::Context) {
+        if self.player.is_some() || self.player_starting || self.player_error.is_some() {
+            return;
+        }
+        let Some(wid) = self.video.as_ref().map(|v| v.id()) else {
+            self.player_error = Some("couldn't create the video window".into());
+            return;
+        };
+        self.player_starting = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("mpv-start".into())
+            .spawn(move || {
+                let res = match system::find_tool("libmpv-2.dll") {
+                    Some(dll) => {
+                        let c = ctx.clone();
+                        Player::start(&dll, Some(wid), move || c.request_repaint()).inspect(|p| p.mark_wid_set())
+                    }
+                    None => Err("libmpv-2.dll not found next to pry.exe".into()),
+                };
+                let _ = tx.send(Msg::Player(res));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Opens a file. Detection reads 64 KB on a worker thread; the window
+    /// never waits on disk.
+    fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.open_id += 1;
+        let id = self.open_id;
+        self.content = Content::Loading;
+        self.wave = None;
+        self.wave_for = None;
+        if let Some(p) = &self.player {
+            if !p.is_current(&path) {
+                p.stop();
+            }
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} - pry")));
+        self.path = Some(path.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("open".into())
+            .spawn(move || {
+                let mut head = Vec::with_capacity(detect::HEAD_LEN);
+                let read = std::fs::File::open(&path).and_then(|f| f.take(detect::HEAD_LEN as u64).read_to_end(&mut head));
+                if let Err(e) = read {
+                    let _ = tx.send(Msg::View {
+                        id,
+                        src: Ok(Source::Owned(Vec::new())),
+                        mode: Mode::Hex,
+                        banner: Some(format!("couldn't open {}: {e}", path.display())),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+                let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                let found = detect::detect(&head, &ext);
+                match found.kind {
+                    Kind::Media { .. } => {
+                        let _ = tx.send(Msg::Detected { path, id });
+                    }
+                    Kind::Text => {
+                        let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
+                    }
+                    Kind::Binary => {
+                        let banner = Some(format!("{}, shown as hex. This version doesn't preview it yet.", found.name));
+                        let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
+                    }
+                    Kind::Unknown => {
+                        let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner: None });
+                    }
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Media that can't play falls back to hex, with the reason on top.
+    fn fallback_to_hex(&mut self, ctx: &egui::Context, reason: String) {
+        let Some(path) = self.path.clone() else { return };
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+        self.wave = None;
+        let (tx, ctx2, id) = (self.tx.clone(), ctx.clone(), self.open_id);
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner: Some(reason) });
+            ctx2.request_repaint();
+        });
+        self.content = Content::Loading;
+    }
+
+    fn handle_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Detected { path, id } if id == self.open_id => {
+                    self.content = Content::Media;
+                    self.pending_media = Some(path);
+                    self.ensure_player(ctx);
+                }
+                Msg::View { id, src, mode, banner } if id == self.open_id => match src {
+                    Ok(src) => {
+                        let c = ctx.clone();
+                        let mut v = Viewer::new(src, mode, move || c.request_repaint());
+                        v.banner = banner;
+                        self.content = Content::View(v);
+                    }
+                    Err(e) => {
+                        let mut v = Viewer::new(Source::Owned(Vec::new()), Mode::Hex, || {});
+                        v.banner = Some(format!("couldn't read the file: {e}"));
+                        self.content = Content::View(v);
+                    }
+                },
+                Msg::Player(res) => {
+                    self.player_starting = false;
+                    match res {
+                        Ok(p) => self.player = Some(p),
+                        Err(e) => self.player_error = Some(e),
+                    }
+                }
+                Msg::NoPrestart => {
+                    self.player_starting = false;
+                    if matches!(self.content, Content::Media) {
+                        self.ensure_player(ctx);
+                    }
+                }
+                Msg::Neighbour(Some(p)) => self.open(ctx, p),
+                _ => {}
+            }
+        }
+        // Hand a detected media file to mpv once mpv is up.
+        if matches!(self.content, Content::Media) {
+            if let Some(err) = self.player_error.clone() {
+                self.pending_media = None;
+                self.fallback_to_hex(ctx, format!("can't play media: {err}"));
+            } else if let Some(p) = &self.player {
+                let Some(path) = self.pending_media.take() else { return };
+                if p.is_current(&path) {
+                    return;
+                }
+                if let Err(e) = p.load(&path) {
+                    self.fallback_to_hex(ctx, format!("can't play this file: {e}"));
+                }
+            }
+        }
+    }
+
+    fn step_file(&self, step: i32) {
+        let Some(cur) = self.path.clone() else { return };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Neighbour(system::neighbour(&cur, step)));
+        });
+    }
+
+    fn toggle_loop(&self) {
+        if let Some(p) = &self.player {
+            let on = !p.state.lock().unwrap().looping;
+            p.set_loop(on);
+        }
+    }
+
+    fn toggle_view_mode(&mut self, ctx: &egui::Context) {
+        if let (Content::View(v), Some(path)) = (&self.content, self.path.clone()) {
+            let mode = if v.mode == Mode::Hex { Mode::Text } else { Mode::Hex };
+            let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::View { id, src: Source::open(&path), mode, banner: None });
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    fn is_media(&self) -> bool {
+        matches!(self.content, Content::Media)
+    }
+
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if pressed(Modifiers::COMMAND, Key::L) {
+            self.toggle_loop();
+        }
+        if pressed(Modifiers::COMMAND, Key::E) {
+            self.convert_open = !self.convert_open;
+        }
+        if pressed(Modifiers::COMMAND, Key::H) {
+            self.toggle_view_mode(ctx);
+        }
+        if pressed(Modifiers::COMMAND, Key::Q) || pressed(Modifiers::COMMAND, Key::W) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if pressed(Modifiers::COMMAND, Key::ArrowRight) {
+            self.step_file(1);
+        }
+        if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
+            self.step_file(-1);
+        }
+        if pressed(Modifiers::NONE, Key::F11) {
+            self.toggle_fullscreen(ctx);
+        }
+        if self.fullscreen && pressed(Modifiers::NONE, Key::Escape) {
+            self.toggle_fullscreen(ctx);
+        }
+        if pressed(Modifiers::NONE, Key::F10) {
+            self.menu(ctx);
+        }
+        if self.is_media() {
+            if let Some(p) = &self.player {
+                if pressed(Modifiers::NONE, Key::Space) {
+                    p.toggle_pause();
+                }
+                if pressed(Modifiers::NONE, Key::ArrowRight) {
+                    p.seek_relative(SEEK_STEP);
+                }
+                if pressed(Modifiers::NONE, Key::ArrowLeft) {
+                    p.seek_relative(-SEEK_STEP);
+                }
+                if pressed(Modifiers::NONE, Key::ArrowUp) {
+                    p.add_volume(VOLUME_STEP);
+                }
+                if pressed(Modifiers::NONE, Key::ArrowDown) {
+                    p.add_volume(-VOLUME_STEP);
+                }
+            }
+        }
+    }
+
+    /// The native menu: every toggle that isn't on screen.
+    fn menu(&mut self, ctx: &egui::Context) {
+        const PLAY: u32 = 1;
+        const LOOP: u32 = 2;
+        const NEXT: u32 = 3;
+        const PREV: u32 = 4;
+        const FULL: u32 = 5;
+        const HEX: u32 = 6;
+        const CONVERT: u32 = 7;
+        const QUIT: u32 = 8;
+        let media = self.is_media() && self.player.is_some();
+        let (paused, looping) = self
+            .player
+            .as_ref()
+            .map(|p| {
+                let s = p.state.lock().unwrap();
+                (s.paused, s.looping)
+            })
+            .unwrap_or((false, false));
+        let view_mode = match &self.content {
+            Content::View(v) => Some(v.mode),
+            _ => None,
+        };
+        let has_file = self.path.is_some();
+        let items = [
+            MenuItem::Item { id: PLAY, label: if paused { "Play\tSpace" } else { "Pause\tSpace" }, checked: false, enabled: media },
+            MenuItem::Item { id: LOOP, label: "Loop\tCtrl+L", checked: looping, enabled: media },
+            MenuItem::Separator,
+            MenuItem::Item { id: NEXT, label: "Next file in folder\tCtrl+Right", checked: false, enabled: has_file },
+            MenuItem::Item { id: PREV, label: "Previous file in folder\tCtrl+Left", checked: false, enabled: has_file },
+            MenuItem::Separator,
+            MenuItem::Item {
+                id: HEX,
+                label: "Hex view\tCtrl+H",
+                checked: view_mode == Some(Mode::Hex),
+                enabled: view_mode.is_some(),
+            },
+            MenuItem::Item { id: FULL, label: "Full screen\tF11", checked: self.fullscreen, enabled: true },
+            MenuItem::Separator,
+            MenuItem::Item { id: CONVERT, label: "Convert\tCtrl+E", checked: false, enabled: true },
+            MenuItem::Item { id: QUIT, label: "Quit\tCtrl+Q", checked: false, enabled: true },
+        ];
+        match win::popup_menu(self.hwnd, &items) {
+            Some(PLAY) => {
+                if let Some(p) = &self.player {
+                    p.toggle_pause();
+                }
+            }
+            Some(LOOP) => self.toggle_loop(),
+            Some(NEXT) => self.step_file(1),
+            Some(PREV) => self.step_file(-1),
+            Some(HEX) => self.toggle_view_mode(ctx),
+            Some(FULL) => self.toggle_fullscreen(ctx),
+            Some(CONVERT) => self.convert_open = !self.convert_open,
+            Some(QUIT) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => {}
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let label_rect = Rect::from_min_size(rect.min + Vec2::new(12.0, 0.0), Vec2::new(64.0, rect.height()));
+        let resp = ui.interact(label_rect, ui.scope_id().with("convert"), Sense::click());
+        let color = if resp.hovered() || self.convert_open { Color32::WHITE } else { Color32::from_gray(150) };
+        ui.painter().text(label_rect.left_center(), egui::Align2::LEFT_CENTER, "convert", FontId::proportional(14.0), color);
+        if resp.clicked() {
+            self.convert_open = !self.convert_open;
+        }
+        ui.painter().hline(rect.x_range(), rect.max.y - 0.5, egui::Stroke::new(1.0, Color32::from_gray(28)));
+    }
+
+    fn convert_panel(&mut self, ui: &mut egui::Ui, rect: Rect) -> f32 {
+        let h = 34.0;
+        let r = Rect::from_min_size(rect.min, Vec2::new(rect.width(), h));
+        ui.painter().text(
+            r.left_center() + Vec2::new(12.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            "The converter isn't in this build yet. It arrives in v0.3.",
+            FontId::proportional(13.0),
+            Color32::from_gray(150),
+        );
+        ui.painter().hline(r.x_range(), r.max.y - 0.5, egui::Stroke::new(1.0, Color32::from_gray(28)));
+        h
+    }
+
+    fn empty_hint(ui: &mut egui::Ui, rect: Rect) {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop a file here",
+            FontId::proportional(15.0),
+            Color32::from_gray(110),
+        );
+    }
+
+    fn media_ui(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some(p) = &self.player else { return };
+        let s = p.state.lock().unwrap().clone();
+        if let Some(e) = s.error {
+            self.fallback_to_hex(ui.ctx(), format!("can't play this file: {e}"));
+            return;
+        }
+        if !s.loaded || s.has_video {
+            return;
+        }
+        // Audio: start peaks once, after playback has started.
+        if self.wave_for != self.path {
+            let c = ui.ctx().clone();
+            self.wave = self.path.as_ref().map(|path| Waveform::start(path, system::find_tool("ffmpeg.exe"), move || c.request_repaint()));
+            self.wave_for = self.path.clone();
+        }
+        if let Some(w) = &self.wave {
+            if let Some(t) = w.ui(ui, rect, s.position, s.duration) {
+                p.seek_absolute(t);
+            }
+        }
+        if s.paused {
+            ui.painter().text(rect.right_top() + Vec2::new(-16.0, 12.0), egui::Align2::RIGHT_TOP, "paused", FontId::proportional(13.0), Color32::from_gray(150));
+        }
+    }
+
+    fn give_wid(&mut self) {
+        if self.wid_given {
+            return;
+        }
+        if let (Some(p), Some(v)) = (&self.player, &self.video) {
+            if p.wid_set() || win::is_visible(self.hwnd) {
+                if !p.wid_set() {
+                    p.set_wid(v.id());
+                }
+                self.wid_given = true;
+            }
+        }
+    }
+
+    fn place_video(&mut self, ctx: &egui::Context, rect: Rect) {
+        let visible = self.is_media() && self.player.as_ref().is_some_and(|p| {
+            let s = p.state.lock().unwrap();
+            s.loaded && s.has_video && s.error.is_none()
+        });
+        if let Some(v) = &mut self.video {
+            let ppp = ctx.pixels_per_point();
+            let (x, y) = ((rect.min.x * ppp).round() as i32, (rect.min.y * ppp).round() as i32);
+            let (w, h) = ((rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32);
+            v.place(x, y, w, h, visible);
+        }
+    }
+
+    fn bench_tick(&mut self, ctx: &egui::Context) {
+        let Some(b) = &mut self.bench else { return };
+        b.frames += 1;
+        if b.frames == 1 {
+            b.marks.push(("frame1_end", win::ms_since_process_start()));
+        }
+        ctx.request_repaint();
+        let state = self.player.as_ref().map(|p| p.state.lock().unwrap().clone());
+        let play_ms = state.as_ref().and_then(|s| s.first_play).map(|t| b.ms(t));
+        let video_ms = state.as_ref().and_then(|s| s.first_video).map(|t| b.ms(t));
+        let window_ms = b.window_ms.get().copied();
+        let (view, detail) = match &self.content {
+            Content::Empty => ("empty", None),
+            Content::Loading => ("loading", None),
+            Content::Media => match &state {
+                Some(s) if s.loaded && s.has_video => ("video", None),
+                Some(s) if s.loaded => ("audio", None),
+                _ => ("media", None),
+            },
+            Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
+        };
+        let settled = match view {
+            "loading" => false,
+            "video" => play_ms.is_some() && video_ms.is_some(),
+            "audio" => play_ms.is_some(),
+            "media" => self.player_error.is_some(),
+            _ => true,
+        };
+        if (window_ms.is_some() && settled) || Instant::now() > b.deadline {
+            let num = |v: Option<f64>| v.map_or("null".to_string(), |v| format!("{v:.1}"));
+            let text = |v: Option<String>| v.map_or("null".to_string(), |v| format!("{v:?}"));
+            let marks: Vec<String> = b.marks.iter().map(|(k, v)| format!("\"{k}\": {v:.1}")).collect();
+            println!(
+                "{{\"window_ms\": {}, \"first_audio_ms\": {}, \"first_video_ms\": {}, \"view\": \"{}\", \"detail\": {}, \"marks\": {{{}}}}}",
+                num(window_ms),
+                num(play_ms),
+                num(video_ms),
+                view,
+                text(detail.or(self.player_error.clone())),
+                marks.join(", ")
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.bench = None;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_messages(&ctx);
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if let Some(first) = dropped.into_iter().next() {
+            self.open(&ctx, first);
+        }
+        self.keyboard(&ctx);
+
+        let full = ctx.content_rect();
+        ui.painter().rect_filled(full, 0.0, Color32::BLACK);
+        let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), if self.fullscreen { 0.0 } else { BAR_H }));
+        if !self.fullscreen {
+            self.top_bar(ui, bar);
+        }
+        let mut content = Rect::from_min_max(Pos2::new(full.min.x, bar.max.y), full.max);
+        if self.convert_open && !self.fullscreen {
+            content.min.y += self.convert_panel(ui, content);
+        }
+
+        let resp = ui.interact(content, ui.scope_id().with("content"), Sense::click());
+        if resp.secondary_clicked() {
+            self.menu(&ctx);
+        }
+        if resp.double_clicked() && self.is_media() {
+            self.toggle_fullscreen(&ctx);
+        }
+
+        match &mut self.content {
+            Content::Empty => Self::empty_hint(ui, content),
+            Content::Loading => {}
+            Content::Media => self.media_ui(ui, content),
+            Content::View(v) => v.ui(ui, content),
+        }
+        self.give_wid();
+        self.place_video(&ctx, content);
+        self.bench_tick(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.wave = None;
+        self.player = None;
+    }
+}
