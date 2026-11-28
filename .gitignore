@@ -1,0 +1,35 @@
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Secrets and local config
+.env
+.env.*
+*.local
+*.p12
+*.mobileprovision
+
+# Xcode / Swift
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.build/
+.swiftpm/
+
+# Third-party binaries: fetched at build time, attached only to releases
+macos/Vendor/
+*.dylib
+*.dmg
+
+# Windows / .NET
+.vs/
+bin/
+obj/
+*.user
