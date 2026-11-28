@@ -1,0 +1,150 @@
+# pry for macOS
+
+A fast native opener for files that Apple's own apps can't open. **v0.1:** media playback, an audio waveform, and a text or hex view for everything else.
+
+pry is a Swift app (SwiftUI `App` plus AppKit views) and is unsandboxed. It declares its file types with `LSHandlerRank` = `Alternate`, so it never takes over a default handler by itself.
+
+## Using it
+
+Open a file from Finder (Open With → pry), drag it onto the window, or press ⌘O. The bar holds one option, `convert`. It stays disabled until v0.3.
+
+| Key | Action |
+|-----|--------|
+| Space | play / pause |
+| ← / → | back / forward 5 seconds |
+| ↑ / ↓ | volume |
+| ⌘L | loop |
+| ⌘] / ⌘[ | next / previous file in the folder |
+| click or drag the waveform | seek |
+
+In the text and hex views, use the arrow keys, Page Up/Down, Home/End and Space to scroll. Click or drag to select rows, then ⌘C to copy them.
+
+## How it works
+
+- **Window first.** The window goes up in `applicationWillFinishLaunching`, before anything is read or decoded. A file is opened on the next run-loop turn.
+- **Type detection.** Magic bytes first, extension second, so a wrong extension still opens. A `.ts` file is MPEG-TS only if its packets say so; otherwise it is text. The header is read off the main thread.
+- **Media.** VLCKit lives in `libPryMedia.dylib`, which is `dlopen`ed the first time a media file opens. Plain launches and text files never load it.
+- **Waveform.** Playback starts first. About 150 ms later the bundled LGPL `ffmpeg` decodes mono 8 kHz samples into a pipe, and peaks are drawn as they arrive, one min/max pair per 10 ms, reduced to one pair per pixel. Peaks are cached in `~/Library/Caches/io.github.ag0nyy-ops.pry/peaks/`, keyed by path, size and modification time.
+- **Text and hex.** The file is memory-mapped (`.mappedIfSafe`) and only the visible rows are drawn. Text lines get a sparse index (every 64th line start) built in the background. A 4 GB binary file opens with 131 MB resident.
+- **Errors.** A file that fails to play shows "Can't play this file." plus its hex dump. VLC reports no decode error, so a file that ends long before its length, or ends without ever showing time or video, counts as failed.
+
+## Building
+
+```sh
+cd macos
+scripts/fetch-deps.sh      # VLCKit (download) + LGPL ffmpeg (build from source, about 2 min)
+scripts/bundle.sh          # → build/pry.app
+swift test                 # type detection, peaks, line index
+scripts/make-samples.sh    # sample files (needs Homebrew ffmpeg)
+scripts/fetch-samples.sh   # real samples for formats ffmpeg can't write
+scripts/check-formats.py   # opens every sample with `pry --bench`
+scripts/bench.py           # timing medians against the targets
+```
+
+`pry --bench [file]` prints one JSON line of timings, in milliseconds since process start, and exits. `--snapshot out.png` also saves the window's views. VLC's video surface is not included in the snapshot.
+
+Third-party binaries are never committed. See [THIRD_PARTY.md](THIRD_PARTY.md).
+
+## Measured speed
+
+Release build. Apple M1 Pro, macOS 27.3. Medians of 7 runs after one warm-up run (`scripts/bench.py`):
+
+| | window visible | first audio | first video frame |
+|---|---|---|---|
+| launch, no file | 192 ms | | |
+| `sample.ogg` (Vorbis) | 194 ms | 277 ms | |
+| `sample.mkv` (H.264 + AAC) | 195 ms | 354 ms | 612 ms |
+| `unknown.bin` (hex) | 191 ms | | rows drawn at 245 ms |
+
+- **Targets:** window under 200 ms (met, warm), first audio under 300 ms (met for audio files, missed for H.264 video).
+- **First audio** is when Core Audio reports pry's process running audio output. VLC's own clock can lag the sound by up to a whole Ogg page, so it isn't used.
+- **H.264 video:** in an MPEG-TS or M2TS container, first audio lands at 430–530 ms. VLC starts audio together with the video decoder. Forcing software decoding saved about 50 ms on mkv but would give up VideoToolbox, so it isn't used.
+- **Cold start:** the first launch after a fresh build or install takes 550–650 ms while macOS checks signatures and pages in the binaries. Truly cold launches, after a reboot, have not been measured.
+
+## Format status
+
+Every row was tested on this Mac with a real file. `scripts/check-formats.py` repeats the check in CI.
+
+- **works:** pry opened and played the file.
+- **skipped (Apple opens it):** AVFoundation (QuickTime, Music) played every track and an Apple app is registered for the type, so pry doesn't declare it. pry still opens it if asked.
+- **not supported:** pry shows the error and the hex view.
+- **not tested:** no sample yet.
+
+### Audio
+
+| Format | Status | Notes |
+|---|---|---|
+| ogg | works | Kept although Apple plays Vorbis. Sample: Vorbis. |
+| oga | skipped (Apple opens it) | FLAC in Ogg fails in pry: VLC 3 can't play it |
+| opus | skipped (Apple opens it) | pry plays it too |
+| spx | works | Real Speex sample. macOS maps `.spx` to System Information, so pry is reached through Open With → Other. |
+| mka | works | |
+| weba | works | |
+| wma | works | |
+| ape | works | Real sample |
+| wv | works | |
+| tta | works | |
+| tak | works | Real sample (TAK 2.2) |
+| mpc | works | Real sample (SV8) |
+| ac3 | skipped (Apple opens it) | pry plays it too |
+| eac3 | skipped (Apple opens it) | pry plays it too |
+| dts | works | |
+| dtshd | not tested | no standalone sample |
+| amr | skipped (Apple opens it) | pry plays it too |
+| ra | works | RealAudio 1.0 (real_144) |
+| dsf | not tested | no sample; ffmpeg can't write DSF |
+| dff | not tested | no sample |
+| shn | not supported | VLC 3 has no Shorten decoder. Shows the error and hex view. |
+| voc | works | |
+| mod | works | Plays, but has no waveform: the LGPL ffmpeg build has no tracker decoder |
+| xm | not tested | no sample |
+| s3m | not tested | no sample |
+| it | not tested | no sample |
+
+### Video
+
+| Format | Status | Notes |
+|---|---|---|
+| mkv | works | |
+| mk3d | works | |
+| webm | works | VP9 + Opus |
+| avi | works | QuickTime claims .avi but can't play this sample |
+| flv | works | |
+| f4v | works | |
+| wmv | works | |
+| asf | works | |
+| ogv | works | VP8 in Ogg; Theora untested (no encoder here) |
+| ogm | works | Real sample |
+| vob | works | AVFoundation decodes it, but no Apple app is registered for .vob |
+| mpg, mpeg | skipped (Apple opens it) | pry plays it too |
+| m2v | skipped (Apple opens it) | pry plays it too |
+| m2ts, mts | skipped (Apple opens it) | H.264 + AC-3. pry plays it too. |
+| ts | skipped (Apple opens it) | H.264 + AAC. pry plays it too. A `.ts` that is TypeScript opens as text. |
+| rm | works | RealVideo 1 |
+| rmvb | works | RealVideo 2 |
+| divx | works | |
+| mxf | works | |
+| nut | works | |
+| ivf | works | VP8 |
+| y4m | works | |
+| dv | skipped (Apple opens it) | pry plays it too |
+| wtv | works | |
+| nsv | not supported | Real VP6 + AAC sample: audio plays, but VLCKit 3 shows no video |
+| amv | works | |
+
+### Subtitles
+
+| Format | Status | Notes |
+|---|---|---|
+| srt | works | Loaded automatically with a video of the same name. Checked by subtitle track count; on-screen rendering not checked automatically. |
+| ass, ssa, vtt | not tested | |
+| sub, idx | not tested | VobSub with its video untested. Opened alone, `.idx` shows as text. |
+
+### Everything else
+
+| Format | Status | Notes |
+|---|---|---|
+| any other file | works | Text view if it decodes as text (UTF-8, or Windows-1252 per line), otherwise hex. A 4 GB file opens. |
+| html, htm, xhtml, svg | not supported | Planned for v0.2 |
+| 7z, rar, zst, tzst, cab, cbr, cb7 | not supported | Planned for v0.4 |
+| 3D, 2D art, Lottie, animated webp | not supported | Planned for v0.5 |

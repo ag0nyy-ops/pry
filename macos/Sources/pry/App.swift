@@ -1,0 +1,369 @@
+// pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+import AppKit
+import CoreAudio
+import SwiftUI
+import PryCore
+import PryShared
+
+@main
+struct PryApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @ObservedObject var viewer = Viewer.shared
+
+    var body: some Scene {
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {}
+                CommandGroup(replacing: .newItem) {
+                    Button("Open…") { viewer.openPanel() }.keyboardShortcut("o")
+                    Button("Next File") { viewer.step(1) }.keyboardShortcut("]").disabled(viewer.url == nil)
+                    Button("Previous File") { viewer.step(-1) }.keyboardShortcut("[").disabled(viewer.url == nil)
+                    Divider()
+                    Button("Convert…") {}.keyboardShortcut("e").disabled(true)   // v0.3
+                }
+                // Disabled outside media so the bare keys reach the text and hex views.
+                CommandMenu("Playback") {
+                  Group {
+                    Button("Play/Pause") { viewer.media?.togglePlay() }.keyboardShortcut(.space, modifiers: [])
+                    Button("Back 5 Seconds") { viewer.media?.jump(-5) }.keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("Forward 5 Seconds") { viewer.media?.jump(5) }.keyboardShortcut(.rightArrow, modifiers: [])
+                    Button("Volume Up") { viewer.media?.volume(10) }.keyboardShortcut(.upArrow, modifiers: [])
+                    Button("Volume Down") { viewer.media?.volume(-10) }.keyboardShortcut(.downArrow, modifiers: [])
+                    Divider()
+                    Toggle("Loop", isOn: $viewer.loop).keyboardShortcut("l")
+                  }
+                  .disabled(!viewer.isMedia)
+                }
+            }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+
+    override init() {
+        Bench.mark("main_ms")
+        super.init()
+    }
+
+    // The window goes up before AppKit finishes launching: it is the first thing people see.
+    // Files passed on the command line start opening right away; Finder opens arrive
+    // through application(_:open:) just after this.
+    func applicationWillFinishLaunching(_ note: Notification) {
+        Bench.armTimeout()
+        Viewer.shared.makeWindow()
+        // Drawn when this run loop pass ends; the next pass sees it on screen.
+        DispatchQueue.main.async { Bench.mark("window_ms") }
+        let args = Array(CommandLine.arguments.dropFirst())
+        if let path = args.enumerated().first(where: { !$0.element.hasPrefix("-") && ($0.offset == 0 || args[$0.offset - 1] != "--snapshot") })?.element {
+            // Next turn: the window draws before anything else happens.
+            DispatchQueue.main.async { Viewer.shared.open(URL(fileURLWithPath: path)) }
+        }
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        Bench.mark("launched_ms")
+        if Viewer.shared.url == nil { Bench.finishIfIdle() }
+    }
+
+    func application(_ app: NSApplication, open urls: [URL]) {
+        // ponytail: one window, first file wins. Multiple windows if people ask.
+        if let url = urls.first { Viewer.shared.open(url) }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+}
+
+/// Owns the single window and whatever it is showing.
+final class Viewer: ObservableObject {
+    static let shared = Viewer()
+
+    @Published private(set) var url: URL?
+    @Published private(set) var isMedia = false
+    @Published var loop = false
+    private(set) var media: (NSView & MediaPlayer)?
+    private let host = Host()
+
+    private var window: NSWindow!
+    private var content: NSView!
+    private var shown: NSView?
+    private var generation = 0
+
+    static let barHeight: CGFloat = 28
+
+    func makeWindow() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 600),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.backgroundColor = .black
+        w.appearance = NSAppearance(named: .darkAqua)
+        w.isReleasedWhenClosed = false
+        w.setFrameAutosaveName("pry")
+        if w.frame.origin == .zero { w.center() }
+
+        let root = DropView(frame: w.contentRect(forFrameRect: w.frame))
+        root.onDrop = { [weak self] in self?.open($0) }
+        root.wantsLayer = true
+        root.layer?.backgroundColor = NSColor.black.cgColor
+        let h = root.bounds.height
+        content = NSView(frame: NSRect(x: 0, y: 0, width: root.bounds.width, height: h - Self.barHeight))
+        content.autoresizingMask = [.width, .height]
+        root.addSubview(content)
+
+        // The bar: black, native window controls on the left, `convert` on the right.
+        let bar = NSView(frame: NSRect(x: 0, y: h - Self.barHeight, width: root.bounds.width, height: Self.barHeight))
+        bar.autoresizingMask = [.width, .minYMargin]
+        let convert = NSButton(title: "convert", target: nil, action: nil)
+        convert.isBordered = false
+        convert.isEnabled = false   // v0.3
+        convert.contentTintColor = .gray
+        convert.font = .systemFont(ofSize: 12)
+        convert.sizeToFit()
+        convert.frame.origin = NSPoint(x: bar.bounds.width - convert.frame.width - 12,
+                                       y: (Self.barHeight - convert.frame.height) / 2)
+        convert.autoresizingMask = [.minXMargin]
+        bar.addSubview(convert)
+        root.addSubview(bar)
+
+        w.contentView = root
+        window = w
+        showHint()
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    func open(_ url: URL) {
+        generation += 1
+        let gen = generation
+        self.url = url
+        window.title = url.lastPathComponent
+        window.representedURL = url
+        Bench.set("file", url.lastPathComponent)
+        // Detection reads the header: off the main thread.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let header: [UInt8]
+            do {
+                let fh = try FileHandle(forReadingFrom: url)
+                header = [UInt8](try fh.read(upToCount: Detect.headerSize) ?? Data())
+                try? fh.close()
+            } catch {
+                DispatchQueue.main.async { if gen == self.generation { self.showError("Can't read this file.", url: nil) } }
+                return
+            }
+            let kind = Detect.kind(header: header, ext: url.pathExtension)
+            let engine = kind == .audio || kind == .video ? MediaEngine.load() : nil
+            engine?.warmUp()
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return }
+                Bench.set("kind", kind.rawValue)
+                switch kind {
+                case .audio, .video:
+                    Bench.watchAudio()
+                    guard let engine else { return self.showError("The media engine is missing from this build.", url: url) }
+                    self.host.onError = { if gen == self.generation { self.showError("Can't play this file.", url: url) } }
+                    self.show(engine.make(url: url, audio: kind == .audio, host: self.host))
+                case .text: self.show(RowsView(url: url, hex: false))
+                case .binary: self.show(RowsView(url: url, hex: true))
+                }
+            }
+        }
+    }
+
+    func showError(_ message: String, url: URL?) {
+        Bench.set("error", message)
+        let v = NSView()
+        let label = NSTextField(labelWithString: message)
+        label.textColor = .lightGray
+        label.font = .systemFont(ofSize: 13)
+        label.sizeToFit()
+        v.addSubview(label)
+        var rows: RowsView?
+        if let url { rows = RowsView(url: url, hex: true); v.addSubview(rows!) }
+        show(v)
+        let b = content.bounds, lh: CGFloat = 28
+        label.frame = NSRect(x: 12, y: b.height - lh + 6, width: b.width - 24, height: 18)
+        label.autoresizingMask = [.width, .minYMargin]
+        rows?.frame = NSRect(x: 0, y: 0, width: b.width, height: b.height - lh)
+        rows?.autoresizingMask = [.width, .height]
+        if url == nil { Bench.finish() }
+    }
+
+    private func show(_ v: NSView) {
+        media?.stop()
+        shown?.removeFromSuperview()
+        media = v as? NSView & MediaPlayer
+        isMedia = media != nil
+        v.frame = content.bounds
+        v.autoresizingMask = [.width, .height]
+        content.addSubview(v)
+        shown = v
+        window.makeFirstResponder(v.subviews.first { $0 is RowsView } ?? v)
+    }
+
+    private func showHint() {
+        let hint = NSTextField(labelWithString: "Drop a file, or press ⌘O")
+        hint.textColor = .gray
+        hint.font = .systemFont(ofSize: 13)
+        hint.sizeToFit()
+        hint.frame.origin = NSPoint(x: (content.bounds.width - hint.frame.width) / 2,
+                                    y: (content.bounds.height - hint.frame.height) / 2)
+        hint.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
+        content.addSubview(hint)
+        shown = hint
+    }
+
+    func openPanel() {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = false
+        if p.runModal() == .OK, let u = p.url { open(u) }
+    }
+
+    /// Next or previous file in the same folder, in Finder order.
+    func step(_ delta: Int) {
+        guard let url else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let dir = url.deletingLastPathComponent()
+            let files = ((try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? [])
+                .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            guard let i = files.firstIndex(where: { $0.lastPathComponent == url.lastPathComponent }),
+                  files.indices.contains(i + delta) else { return }
+            DispatchQueue.main.async { self.open(files[i + delta]) }
+        }
+    }
+}
+
+/// libPryMedia (VLCKit and the waveform), loaded the first time a media file opens.
+enum MediaEngine {
+    private static let lock = NSLock()
+    private static var cached: MediaPlayer.Type?
+
+    static func load() -> MediaPlayer.Type? {
+        lock.lock(); defer { lock.unlock() }
+        if let cached { return cached }
+        let path = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/libPryMedia.dylib").path
+        guard dlopen(path, RTLD_NOW) != nil else { return nil }
+        cached = NSClassFromString("PryMediaView") as? MediaPlayer.Type
+        return cached
+    }
+}
+
+/// The app side of the media bridge.
+final class Host: NSObject, MediaHost {
+    var onError: (() -> Void)?
+    var loop: Bool { Viewer.shared.loop }
+    func mediaFailed() { onError?() }
+    var benchOn: Bool { Bench.on }
+    func benchMark(_ key: String) { Bench.mark(key) }
+    func benchSet(_ key: String, _ value: Any) { Bench.set(key, value) }
+    func benchHas(_ key: String) -> Bool { Bench.has(key) }
+    func benchFinish() { Bench.finish() }
+}
+
+/// Root view that accepts dropped files.
+final class DropView: NSView {
+    var onDrop: ((URL) -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        registerForDraggedTypes([.fileURL])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation { url(s) == nil ? [] : .copy }
+    override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
+        guard let u = url(s) else { return false }
+        onDrop?(u)
+        return true
+    }
+    private func url(_ s: NSDraggingInfo) -> URL? {
+        s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL
+    }
+}
+
+/// `--bench`: prints one JSON line of timings (ms since process start) and exits.
+enum Bench {
+    static let on = CommandLine.arguments.contains("--bench")
+    private static var values: [String: Any] = [:]
+    private static var finished = false
+
+    static func set(_ k: String, _ v: Any) { if on { values[k] = v } }
+
+    static func mark(_ k: String) {
+        guard on, values[k] == nil else { return }
+        values[k] = sinceStart()
+    }
+
+    static func has(_ k: String) -> Bool { values[k] != nil }
+
+    static func finishIfIdle() {
+        guard on else { return }
+        DispatchQueue.main.async { finish() }
+    }
+
+    static func finish() {
+        guard on, !finished else { return }
+        finished = true
+        let json = (try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])) ?? Data()
+        let code: Int32 = values["error"] == nil ? 0 : 1
+        FileHandle.standardOutput.write(json + Data("\n".utf8))
+        // `--snapshot out.png`: the window's layers half a second later, once everything has drawn.
+        // VLC's video surface is not included.
+        guard let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count else { exit(code) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if let w = NSApp.windows.first, let v = w.contentView, let layer = v.layer,
+               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width * w.backingScaleFactor),
+                                          pixelsHigh: Int(v.bounds.height * w.backingScaleFactor), bitsPerSample: 8,
+                                          samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                          bytesPerRow: 0, bitsPerPixel: 0),
+               let ctx = NSGraphicsContext(bitmapImageRep: rep)?.cgContext {
+                ctx.scaleBy(x: w.backingScaleFactor, y: w.backingScaleFactor)
+                layer.render(in: ctx)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+            }
+            exit(code)
+        }
+    }
+
+    /// First audio = the moment Core Audio reports this process running audio output.
+    /// VLC's own clock can lag the sound by a whole Ogg page, so it is not used for this.
+    static func watchAudio() {
+        guard on else { return }
+        DispatchQueue.global(qos: .userInteractive).async {
+            var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+                                               mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var pid = getpid(), obj = AudioObjectID(0), size = UInt32(MemoryLayout<AudioObjectID>.size)
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                var running: UInt32 = 0, rsize = UInt32(4)
+                a.mSelector = kAudioHardwarePropertyTranslatePIDToProcessObject
+                if obj == 0 { AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &obj) }
+                a.mSelector = kAudioProcessPropertyIsRunningOutput
+                if obj != 0, AudioObjectGetPropertyData(obj, &a, 0, nil, &rsize, &running) == noErr, running != 0 {
+                    let ms = sinceStart()
+                    DispatchQueue.main.async { if values["first_audio_ms"] == nil { values["first_audio_ms"] = ms } }
+                    return
+                }
+                usleep(1000)
+            }
+        }
+    }
+
+    static func armTimeout(_ seconds: Double = 15) {
+        guard on else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { set("error", "timeout"); finish() }
+    }
+
+    /// Milliseconds since this process started, from the kernel's record of its start time.
+    static func sinceStart() -> Int {
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        sysctl(&mib, 4, &kp, &size, nil, 0)
+        let t = kp.kp_proc.p_un.__p_starttime
+        let start = Double(t.tv_sec) + Double(t.tv_usec) / 1e6
+        return Int((Date().timeIntervalSince1970 - start) * 1000)
+    }
+}
