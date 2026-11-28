@@ -5,6 +5,7 @@
 
 mod actions;
 mod app;
+mod convert;
 mod detect;
 mod html;
 mod mpv;
@@ -21,7 +22,9 @@ use std::sync::{Arc, OnceLock};
 const USAGE: &str = "pry [file]
   --bench [file]   print window and first-audio timings as JSON, then exit
   --register       add pry to \"Open with\" for this user (defaults stay as they are)
-  --unregister     remove it again";
+  --unregister     remove it again
+  --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>
+                   convert next to the source (never overwrites), print progress, then exit";
 
 pub struct Args {
     pub file: Option<PathBuf>,
@@ -91,12 +94,64 @@ fn icon() -> eframe::egui::IconData {
     eframe::egui::IconData { rgba, width: N, height: N }
 }
 
+/// `pry --convert <file> <target>`: the converter without a window, for
+/// scripts and for testing. Returns the exit code.
+fn convert_cli(rest: &[std::ffi::OsString]) -> i32 {
+    let (Some(file), Some(target)) = (rest.first(), rest.get(1).and_then(|t| t.to_str())) else {
+        eprintln!("usage: pry --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>");
+        return 2;
+    };
+    let Some(target) = convert::Target::parse(target) else {
+        eprintln!("unknown target '{target}'. Use one of: mp4 webm mp3 m4a opus flac wav");
+        return 2;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = convert::Job::start(
+        std::path::Path::new(file),
+        target,
+        system::find_tool("ffmpeg.exe"),
+        system::find_tool("ffprobe.exe"),
+        move || {
+            let _ = tx.send(());
+        },
+    );
+    let mut last_pct = -1;
+    while rx.recv().is_ok() {
+        let s = job.state();
+        if let Some(f) = s.fraction() {
+            let pct = (f * 100.0) as i32;
+            if pct / 10 != last_pct / 10 {
+                println!("{pct}%");
+                last_pct = pct;
+            }
+        }
+        match s {
+            convert::State::Finished(p) => {
+                println!("saved {}", p.display());
+                return 0;
+            }
+            convert::State::Failed(e) => {
+                eprintln!("couldn't convert: {e}");
+                return 1;
+            }
+            convert::State::Cancelled => return 1,
+            _ => {}
+        }
+    }
+    1
+}
+
 fn main() {
     let started = std::time::Instant::now();
     let started_ms = win::ms_since_process_start();
 
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if argv.first().is_some_and(|a| a == "--convert") {
+        attach_console();
+        std::process::exit(convert_cli(&argv[1..]));
+    }
     let mut args = Args { file: None, bench: false, prestart: None };
-    for a in std::env::args_os().skip(1) {
+    for a in argv {
         match a.to_str() {
             Some("--bench") => args.bench = true,
             Some("--register") | Some("--unregister") => {
