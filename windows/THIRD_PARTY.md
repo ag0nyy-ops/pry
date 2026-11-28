@@ -1,0 +1,54 @@
+<!-- pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE -->
+# Third-party software in pry for Windows
+
+pry's own code is MIT (see `LICENSE` at the repo root). The name "pry" is not covered by that license (see `TRADEMARK.md`).
+
+No third-party binaries are committed to git. `scripts/fetch-deps.ps1` downloads them at build time into `windows/vendor/` (ignored by git). They would only ever be attached to a GitHub release, never checked in.
+
+## Runtime binaries
+
+| Binary | Version checked | License | Source | How pry uses it |
+| --- | --- | --- | --- | --- |
+| `libmpv-2.dll` | mpv v0.42.0-38-gbcde6b93c, shinchiro build `20261111` | **GPL-2.0-or-later** (built without `-Dgpl=false`; read from the dll's own `mpv-configuration` property) | https://github.com/mpv-player/mpv · build: https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111 | loaded at runtime with `LoadLibrary`, only when a media file opens |
+| `ffmpeg.exe`, `ffprobe.exe` | n9.0.2-982-g836df4e858 (BtbN `ffmpeg-n9.0-latest-win64-lgpl-9.0.zip`) | **LGPL-3.0-or-later** (`--enable-version3`, no `--enable-gpl`, no `--enable-nonfree`; libx264/libx265 disabled) | https://ffmpeg.org · build: https://github.com/BtbN/FFmpeg-Builds | separate process, argument array, never a shell string |
+
+`fetch-deps.ps1` prints the SHA-256 of each download. The values from the last fetch:
+
+```
+273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452  mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
+2426cf761616fa4178200dcaea3431a1dddef2b33afbf4d792c4ec376ee6790f  ffmpeg-n9.0-latest-win64-lgpl-9.0.zip
+```
+
+BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes. Pin a dated `autobuild-*` tag before a release.
+
+### License notes (read before any release)
+
+- **libmpv is GPL in this build.** pry's source can stay MIT (MIT code may be combined with GPL code), but a release zip that includes this `libmpv-2.dll` is a GPL distribution: it must ship the GPL text, and it must provide, or offer in writing, the complete corresponding source for libmpv and every library linked into it. The clean fix is an LGPL libmpv: build mpv with `-Dgpl=false` against an LGPL ffmpeg. That is not done yet. **Don't publish a release with this dll until that's decided.**
+- **ffmpeg is LGPL-3.0 here**, not LGPL-2.1, because the build enables opencore-amr (Apache-2.0), which forces version 3. pry runs it as a separate program, which is the simplest way to stay clear of linking questions. A release must include the LGPL text, link to the exact source, and note that users may swap the exe.
+- **OpenH264** is compiled into that ffmpeg from source. Cisco's patent license covers only Cisco's own prebuilt binary, not builds from source. H.264 patent coverage for a source build is the distributor's problem. This needs a decision before a release that includes ffmpeg.
+- **unrar is not used.** Its license isn't open source: it forbids using the code to recreate the RAR compression algorithm. When archives arrive (v0.4), RAR will be read through libarchive (BSD-2-Clause) if that works well enough. If unrar is ever added, it will be an optional, separately downloaded component, and flagged before any release.
+- **MIDI**: the libmpv build has no software synth, so `.mid` plays nothing (see the README format table). Adding a soundfont means picking one with a license that allows redistribution.
+
+## Rust crates
+
+Compiled into `pry.exe`. All permissive: MIT, Apache-2.0, BSD, ISC, Zlib, Unlicense, Unicode-3.0. One crate is dual-licensed "Apache-2.0 OR GPL-2.0-only"; pry uses it under Apache-2.0. Check with:
+
+```powershell
+cargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msvc
+```
+
+Direct dependencies:
+
+| Crate | License | Source |
+| --- | --- | --- |
+| eframe / egui | MIT OR Apache-2.0 | https://github.com/emilk/egui |
+| memmap2 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
+| memchr | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
+| libloading | ISC | https://github.com/nagisa/rust_libloading |
+| windows-sys | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| winreg | MIT | https://github.com/gentoo90/winreg-rs |
+| raw-window-handle | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-windowing/raw-window-handle |
+
+## Fonts
+
+None bundled. pry uses Segoe UI and Consolas from `%WINDIR%\Fonts` at runtime.
