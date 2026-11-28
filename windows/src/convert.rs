@@ -30,10 +30,15 @@ pub enum Target {
     Opus,
     Flac,
     Wav,
+    Png,
+    Jpg,
+    Webp,
 }
 
 pub const VIDEO_TARGETS: &[Target] = &[Target::Mp4, Target::Webm];
 pub const AUDIO_TARGETS: &[Target] = &[Target::Mp3, Target::M4a, Target::Opus, Target::Flac, Target::Wav];
+/// Images (v0.4): decoded like the viewer does, encoded by the image crate.
+pub const IMAGE_TARGETS: &[Target] = &[Target::Png, Target::Jpg, Target::Webp];
 
 impl Target {
     pub fn ext(self) -> &'static str {
@@ -45,7 +50,14 @@ impl Target {
             Target::Opus => "opus",
             Target::Flac => "flac",
             Target::Wav => "wav",
+            Target::Png => "png",
+            Target::Jpg => "jpg",
+            Target::Webp => "webp",
         }
+    }
+
+    pub fn is_image(self) -> bool {
+        matches!(self, Target::Png | Target::Jpg | Target::Webp)
     }
 
     pub fn is_video(self) -> bool {
@@ -54,7 +66,8 @@ impl Target {
 
     pub fn parse(s: &str) -> Option<Target> {
         let s = s.trim_start_matches('.').to_ascii_lowercase();
-        VIDEO_TARGETS.iter().chain(AUDIO_TARGETS).copied().find(|t| t.ext() == s)
+        let s = if s == "jpeg" { "jpg".to_string() } else { s };
+        VIDEO_TARGETS.iter().chain(AUDIO_TARGETS).chain(IMAGE_TARGETS).copied().find(|t| t.ext() == s)
     }
 
     /// One line for the spec table and `--help`.
@@ -67,6 +80,9 @@ impl Target {
             Target::Opus => "Opus 160k",
             Target::Flac => "lossless",
             Target::Wav => "16-bit PCM",
+            Target::Png => "lossless, keeps transparency",
+            Target::Jpg => "quality 90, transparency onto white",
+            Target::Webp => "lossless, keeps transparency",
         }
     }
 }
@@ -190,6 +206,8 @@ pub fn ffmpeg_args(target: Target, input: &Path, output: &Path, probe: &Probe) -
         Target::Opus => s(&["-map", "0:a:0", "-vn", "-c:a", "libopus", "-b:a", "160k", "-f", "opus"]),
         Target::Flac => s(&["-map", "0:a:0", "-vn", "-c:a", "flac", "-f", "flac"]),
         Target::Wav => s(&["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "wav"]),
+        // Images never go through ffmpeg; see `run_image`.
+        Target::Png | Target::Jpg | Target::Webp => Vec::new(),
     });
     a.push(abs(output));
     a
@@ -312,6 +330,9 @@ fn run(
     child_slot: &Mutex<Option<Child>>,
     on_change: &dyn Fn(),
 ) -> Result<PathBuf, String> {
+    if target.is_image() {
+        return run_image(src, target, state, cancel, on_change);
+    }
     let ffmpeg = ffmpeg.ok_or("ffmpeg.exe not found next to pry.exe")?;
     let probe = match ffprobe {
         Some(fp) => Command::new(fp)
@@ -402,6 +423,39 @@ fn run(
     Ok(fin)
 }
 
+/// Image targets: decode exactly as the viewer does (WIC, then the image
+/// crate, EXIF orientation applied), encode, then the same temp-and-rename.
+/// Metadata (EXIF, colour profile) isn't carried over.
+fn run_image(src: &Path, target: Target, state: &Mutex<State>, cancel: &AtomicBool, on_change: &dyn Fn()) -> Result<PathBuf, String> {
+    *state.lock().unwrap() = State::Running { done: 0.0, total: None };
+    on_change();
+    let decoded = crate::picture::decode(src)?;
+    if decoded.width != decoded.full_width || decoded.height != decoded.full_height {
+        // The viewer's size cap would silently shrink the output.
+        return Err(format!("this image is {} x {}, bigger than pry converts (8192 px a side, 40 MP)", decoded.full_width, decoded.full_height));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let dir = src.parent().ok_or("the file has no folder")?;
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "converted".into());
+    let tmp = temp_output(dir, &stem, target.ext());
+    if let Err(e) = crate::picture::encode(&decoded, target.ext(), &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("cancelled".into());
+    }
+    let fin = unique_output(dir, &stem, target.ext());
+    std::fs::rename(&tmp, &fin).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("couldn't save {}: {e}", fin.display())
+    })?;
+    Ok(fin)
+}
+
 /// A probe with nothing in it means ffprobe failed; let ffmpeg decide then.
 fn ffprobe_ran(p: &Probe) -> bool {
     p.duration.is_some() || p.has_audio || p.video.is_some()
@@ -421,7 +475,8 @@ mod tests {
         assert_eq!(Target::parse("MP3"), Some(Target::Mp3));
         assert_eq!(Target::parse(".webm"), Some(Target::Webm));
         assert_eq!(Target::parse("avi"), None);
-        for t in VIDEO_TARGETS.iter().chain(AUDIO_TARGETS) {
+        assert_eq!(Target::parse("JPEG"), Some(Target::Jpg));
+        for t in VIDEO_TARGETS.iter().chain(AUDIO_TARGETS).chain(IMAGE_TARGETS) {
             assert_eq!(Target::parse(t.ext()), Some(*t));
             assert!(!t.describe().is_empty());
         }

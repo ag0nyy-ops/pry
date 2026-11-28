@@ -36,8 +36,13 @@ fn hkcu() -> winreg::RegKey {
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
 }
 
-/// Resident mode is on unless turned off (`Resident` = 0).
+/// Resident mode is on unless turned off (`Resident` = 0). `PRY_NO_RESIDENT`,
+/// for development and tests, keeps a launch on its own: it neither hands
+/// off to a running pry nor becomes resident.
 pub fn enabled() -> bool {
+    if std::env::var_os("PRY_NO_RESIDENT").is_some() {
+        return false;
+    }
     hkcu().open_subkey(KEY).and_then(|k| k.get_value::<u32, _>("Resident")).map(|v| v != 0).unwrap_or(true)
 }
 
