@@ -19,8 +19,15 @@ The top bar holds `convert` and, after a thin divider, a few controls that chang
 | Media | audio and video (mpv) | loop, speed |
 | Text | text, code, subtitles | zoom |
 | Hex | binary and unknown files, and anything in hex view | bytes per row, zoom |
+| Page (v0.2) | html, htm, xhtml, svg, mht, mhtml | zoom, `source` |
+| Page source | a page shown as text with `source` | zoom, `page` |
 
 Images, archives and documents open in hex until their viewers ship (v0.4 and later). Each viewer adds its own row to this table when it lands, and stays within two actions.
+
+### Source and page (pages)
+
+- `source` shows the page's markup in the text view. `page` goes back to the rendered page.
+- The zoom steps are the same as text. On a page they drive the web engine's zoom, so the layout reflows.
 
 ### Loop (media)
 

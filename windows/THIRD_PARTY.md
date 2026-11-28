@@ -21,7 +21,18 @@ No third-party binaries are committed to git. `scripts/fetch-deps.ps1` downloads
 
 BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes. Pin a dated `autobuild-*` tag before a release.
 
+## Linked into pry.exe (HTML viewer, v0.2)
+
+| Component | Version | License | Source | How pry uses it |
+| --- | --- | --- | --- | --- |
+| `wry` | 0.58 | Apache-2.0 OR MIT | https://github.com/tauri-apps/wry | hosts WebView2 in a child window |
+| `webview2-com`, `webview2-com-sys` | 0.39 | MIT (the Rust bindings) | https://github.com/wravery/webview2-rs | WebView2 COM interfaces |
+| `WebView2LoaderStatic.lib` | shipped inside `webview2-com-sys` 0.39 | **Microsoft's WebView2 SDK license, not MIT** (not yet checked line by line) | Microsoft.Web.WebView2 NuGet package | statically linked; finds the system's WebView2 runtime |
+| Microsoft Edge WebView2 Runtime | the user's own (Evergreen, part of Windows 11) | Microsoft | preinstalled | renders pages; pry doesn't ship it |
+
 ### License notes (read before any release)
+
+- **WebView2 loader.** pry links Microsoft's static WebView2 loader. The loader is made to ship inside apps, but nobody has read its license against pry's release plan yet. Check it, and add its notice to the release zip, before publishing a build with the HTML viewer.
 
 - **libmpv is GPL in this build.** pry's source can stay MIT (MIT code may be combined with GPL code), but a release zip that includes this `libmpv-2.dll` is a GPL distribution: it must ship the GPL text, and it must provide, or offer in writing, the complete corresponding source for libmpv and every library linked into it. The clean fix is an LGPL libmpv: build mpv with `-Dgpl=false` against an LGPL ffmpeg. That is not done yet. **Don't publish a release with this dll until that's decided.**
 - **ffmpeg is LGPL-3.0 here**, not LGPL-2.1, because the build enables opencore-amr (Apache-2.0), which forces version 3. pry runs it as a separate program, which is the simplest way to stay clear of linking questions. A release must include the LGPL text, link to the exact source, and note that users may swap the exe.
