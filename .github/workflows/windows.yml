@@ -1,0 +1,110 @@
+# pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+name: windows
+
+on:
+  push:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+    working-directory: windows
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            windows/target
+          key: cargo-${{ hashFiles('windows/Cargo.lock') }}
+
+      - name: Unit tests (type detection, path traversal, viewer, waveform)
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - uses: actions/cache@v4
+        with:
+          path: windows/vendor
+          key: vendor-${{ hashFiles('windows/scripts/fetch-deps.ps1') }}
+
+      - name: Fetch libmpv and LGPL ffmpeg (not committed; see THIRD_PARTY.md)
+        run: ./scripts/fetch-deps.ps1
+
+      # Hosted runners have no GPU and only OpenGL 1.1. Mesa's software
+      # OpenGL (llvmpipe), dropped next to pry.exe, lets the window open.
+      # It is only used here, never shipped.
+      - name: Software OpenGL for the runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = gh api repos/pal1000/mesa-dist-win/releases/latest --jq .tag_name
+          $asset = "mesa3d-$tag-release-msvc.7z"
+          gh release download $tag -R pal1000/mesa-dist-win -p $asset -D $env:RUNNER_TEMP
+          $x = Join-Path $env:RUNNER_TEMP mesa
+          New-Item -ItemType Directory -Force $x | Out-Null
+          & "$env:WINDIR\System32\tar.exe" -xf (Join-Path $env:RUNNER_TEMP $asset) -C $x
+          Copy-Item "$x\x64\*.dll" target\release\
+
+      - name: Bench
+        env:
+          # No audio device on the runner.
+          PRY_MPV_OPTS: "ao=null"
+        run: |
+          ./scripts/make-samples.ps1
+          $targets = @{ window_ms = 200; first_audio_ms = 300 }
+          $rows = @()
+          foreach ($f in "samples/formats/sample.ogg", "samples/formats/sample.mkv", "samples/formats/sample.webm", "samples/formats/sample.unknownbin", "samples/formats/sample.rs") {
+            $json = & ./target/release/pry.exe --bench $f | Out-String
+            Write-Host "$f $json"
+            $r = $json | ConvertFrom-Json
+            $rows += [pscustomobject]@{ file = $f; window_ms = $r.window_ms; first_audio_ms = $r.first_audio_ms; first_video_ms = $r.first_video_ms; view = $r.view }
+            if ($null -eq $r.window_ms) { Write-Host "::error::$f: window never became visible" ; exit 1 }
+            foreach ($k in $targets.Keys) {
+              if ($r.$k -and $r.$k -gt $targets[$k]) {
+                Write-Host "::warning::$f $k = $($r.$k) ms, target $($targets[$k]) ms (software GL on a shared runner is slower than real hardware)"
+              }
+            }
+          }
+          $expect = @{ "sample.ogg" = "audio"; "sample.mkv" = "video"; "sample.webm" = "video"; "sample.unknownbin" = "hex"; "sample.rs" = "text" }
+          foreach ($row in $rows) {
+            $want = $expect[(Split-Path -Leaf $row.file)]
+            if ($row.view -ne $want) { Write-Host "::error::$($row.file) opened as '$($row.view)', expected '$want'"; exit 1 }
+          }
+          $rows | Format-Table | Out-String | Write-Host
+          $rows | ConvertTo-Json | Set-Content bench.json
+
+      - name: Format check
+        env:
+          PRY_MPV_OPTS: "ao=null"
+        run: ./scripts/check-formats.ps1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-and-formats
+          path: |
+            windows/bench.json
+            windows/samples/formats.json
