@@ -1,7 +1,7 @@
 <!-- pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE -->
 # pry for Windows
 
-A black window that opens basically any file, as fast as it can. This folder is the Windows app, written in Rust. Status: **v0.2**: media playback, an audio waveform, saved web pages (html, svg, mht) shown with scripts off and no network, and a text/hex fallback for everything else.
+A black window that opens basically any file, as fast as it can. This folder is the Windows app, written in Rust. Status: **v0.3**: media playback, an audio waveform, a converter for audio and video, saved web pages (html, svg, mht) shown with scripts off and no network, and a text/hex fallback for everything else.
 
 ## Use it
 
@@ -10,6 +10,7 @@ pry.exe [file]
 pry.exe --register      add pry to "Open with" for your user (your default apps stay as they are)
 pry.exe --unregister    remove it again
 pry.exe --bench file    print timings as JSON, then exit
+pry.exe --convert file mp3    convert next to the file (never overwrites), then exit
 ```
 
 Drag a file onto the window to open it. Right-click anywhere (or press F10) for the menu.
@@ -26,7 +27,7 @@ The top bar has quick actions that follow what's open: loop and speed for audio 
 | Ctrl+= / Ctrl+-, Ctrl+0 | zoom text and hex, back to 100% |
 | Ctrl+Right / Ctrl+Left | next / previous file in the folder |
 | Ctrl+H | switch between text and hex view |
-| Ctrl+E or `convert` | converter (arrives in v0.3) |
+| Ctrl+E or `convert` | converter: audio and video to mp4, webm, mp3, m4a, opus, flac or wav, saved next to the file |
 | F11, double-click video | full screen (Esc leaves) |
 | Ctrl+Q, Ctrl+W | quit |
 | Wheel, PgUp/PgDn, Home/End, arrows | scroll text and hex |
@@ -39,6 +40,7 @@ Click or drag on the waveform to seek.
 - **Media** plays through libmpv, loaded with `LoadLibrary` only when a media file shows up, so text files never pay for the 116 MB dll. When pry starts with a media file, mpv starts on a worker thread from `main`, in parallel with the window, and audio begins before the window is even visible. Until the window exists, video decodes into mpv's null output. Once the window is visible, pry hands mpv a disabled child window and swaps the output, so video appears there. Because the child is disabled, clicks, the wheel and drops on the video still reach pry. Compiled GPU shaders are cached in `%LOCALAPPDATA%\pry\mpv-shaders` (first frame ~820 ms → ~510 ms).
 - **Waveform**: playback starts first. Then a bundled `ffmpeg` process (started with an argument array, never a shell string) decodes 8 kHz mono, and pry keeps one min/max pair per 32 ms, merged down to about one pair per pixel when drawing. Peaks show up as they decode and are cached in `%LOCALAPPDATA%\pry\peaks`, keyed by path, size and modification time.
 - **Pages** (html, htm, xhtml, svg, mht, mhtml) render in WebView2, which starts only when a page opens and only once the window is visible. JavaScript is off, every response carries a Content-Security-Policy that allows only pry's own `http://pry.localhost` origin, and that origin is answered by pry from the page's folder, so nothing is ever fetched from the network. Links out of the file aren't followed. MHTML archives are parsed by pry and served part by part. Spec: [docs/html-viewer.md](../docs/html-viewer.md).
+- **Converter**: the bundled ffmpeg runs as its own process (argument array, absolute paths, no console). It writes to a hidden temp file next to the source, which is renamed to a free name (`name.mp3`, `name (1).mp3`, …) only after a clean finish, so nothing is ever overwritten or left half-written. H.264 uses Windows' Media Foundation encoder. Spec: [docs/converter.md](../docs/converter.md).
 - **Text and hex** use a memory map and only decode the rows on screen. Text line positions come from a background scan that keeps every 256th line start, so a 1.5 GB text file needs about 1 MB of index. The scan reads in 1 MB chunks instead of faulting in the map. Measured on a 1.5 GB text file: 71 MB working set. On a 4.5 GB binary file: 68 MB.
 - Opening a file never runs it. Scripts and executables are only displayed.
 
