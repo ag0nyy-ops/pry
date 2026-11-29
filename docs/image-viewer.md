@@ -27,4 +27,4 @@ Pictures open centred on black, fitted to the window (small ones stay at 100%). 
 
 ## Not yet
 
-Animation (GIF, APNG, animated WebP play only their first frame) and layered 2D art formats (psd, kra, xcf, aseprite…) come in v0.6.
+Animated GIF, APNG and WebP play since v0.6 ([animation.md](animation.md)). Layered 2D art formats (psd, kra, xcf, aseprite…) come in v0.6.

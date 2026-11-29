@@ -15,6 +15,7 @@ What's built, what's next, and the decisions already made for later versions, so
 | v0.4 (1/3) | image viewer; png/jpg/webp conversion | [docs/image-viewer.md](../docs/image-viewer.md) |
 | v0.4 (2/3) | archives: list, preview, extract (zip, 7z, tar.*, rar, cab, iso) | [docs/archives.md](../docs/archives.md) |
 | v0.4 (3/3) | compressing: zip, 7z (AES-256), tar.*; Compress with pry (HKCU) | [docs/archives.md](../docs/archives.md#compressing) |
+| v0.6 (1/3) | animation: gif/apng/webp playback, Lottie | [docs/animation.md](../docs/animation.md) |
 | v0.5 | documents: pdf (Windows renderer), office, rtf, epub as safe HTML | [docs/documents.md](../docs/documents.md) |
 
 ## Resident mode (built, as asked)
