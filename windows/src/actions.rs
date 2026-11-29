@@ -25,6 +25,8 @@ pub enum Set {
     Archive,
     /// `Compress with pry` (v0.4): format, password for 7z, compress.
     Compress,
+    /// The 3D viewer (v0.6): zoom and reset the view.
+    Model,
 }
 
 /// Playback speeds, 0.5x to 2x in quarter steps. mpv's `speed` property.

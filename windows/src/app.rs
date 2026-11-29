@@ -17,6 +17,7 @@ use crate::convert;
 use crate::detect::{self, Kind};
 use crate::documents;
 use crate::html;
+use crate::model;
 use crate::picture;
 use crate::resident;
 use crate::mpv::Player;
@@ -49,6 +50,8 @@ enum Msg {
     Picture { id: u64, decoded: picture::Decoded, format: &'static str },
     /// An animated gif, apng or webp (v0.6).
     Animation { id: u64, frames: picture::Frames, format: &'static str },
+    /// A 3D model (v0.6).
+    Model { id: u64, mesh: model::Mesh, format: &'static str },
     Archive { id: u64, format: archive::Format, entries: Vec<archive::Entry> },
     /// An entry pulled out of `archive` to look at.
     Preview { file: PathBuf, archive: PathBuf },
@@ -65,6 +68,7 @@ enum Content {
     Image(picture::View),
     Archive(archive::View),
     Pdf(documents::PdfView),
+    Model(model::View),
     /// "Compress with pry": the items, the chosen format, when the last
     /// item arrived (items that arrive together join one session).
     Compress { sources: Vec<PathBuf>, out: archive::Out, last: Instant },
@@ -580,6 +584,16 @@ impl App {
                     ctx.request_repaint();
                     return;
                 }
+                // 3D models (v0.6): several are plain text, so ahead of text.
+                if let Some(kind) = model::Kind::from(found.name, &ext) {
+                    let msg = match model::load(&path, kind) {
+                        Ok(mesh) => Msg::Model { id, mesh, format: kind.label() },
+                        Err(e) => Msg::View { id, src: Source::open(&path), mode: if found.kind == Kind::Text { Mode::Text } else { Mode::Hex }, banner: Some(format!("{}, pry couldn't read the model: {e}.", kind.label())) },
+                    };
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                    return;
+                }
                 // 2D art (v0.6), ahead of archives and images: several art
                 // formats are zips or gzip underneath.
                 if let Some(res) = art::open(&path, found.name, &ext, &head) {
@@ -809,6 +823,9 @@ impl App {
                     }
                     ctx.request_repaint();
                 }
+                Msg::Model { id, mesh, format } if id == self.open_id => {
+                    self.content = Content::Model(model::View::new(mesh, format));
+                }
                 Msg::Animation { id, frames, format } if id == self.open_id => {
                     self.content = Content::Image(picture::View::animated(ctx, frames, format.trim_end_matches(" image").to_string()));
                 }
@@ -898,6 +915,7 @@ impl App {
             Content::Compress { .. } => Set::Compress,
             // A pdf zooms like text; the stepper scales the page width.
             Content::Pdf(_) => Set::Text,
+            Content::Model(_) => Set::Model,
             Content::Empty | Content::Loading => Set::None,
         }
     }
@@ -1198,6 +1216,23 @@ impl App {
             row.gap();
         }
         match set {
+            Set::Model => {
+                row.item(ui, "zoom-label", "zoom", Item::Label);
+                let d = row.stepper(ui, "model-zoom", "view", false, false);
+                if let Content::Model(v) = &mut self.content {
+                    match d {
+                        0 => {}
+                        i32::MIN => v.reset(),
+                        d => v.zoom(d),
+                    }
+                }
+                row.gap();
+                if row.item(ui, "model-reset", "reset", Item::Button { active: false, enabled: true }).clicked() {
+                    if let Content::Model(v) = &mut self.content {
+                        v.reset();
+                    }
+                }
+            }
             Set::Compress => {
                 let current = match &self.content {
                     Content::Compress { out, .. } => *out,
@@ -1569,6 +1604,7 @@ impl App {
             Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
             Content::Page(_) => (match self.page_doc { Some("lottie") => "animation", Some(_) => "document", None => "html" }, self.page_doc.map(str::to_string)),
             Content::Pdf(v) => ("pdf", Some(format!("{} pages", v.page_count()))),
+            Content::Model(v) => ("3d", Some(format!("{} triangles {}", v.triangles, v.format))),
             Content::Image(v) => ("image", Some(format!("{} x {} {} via {}", v.full[0], v.full[1], v.format, v.via))),
             Content::Archive(v) => ("archive", Some(format!("{}, {} entries", v.format.label(), v.entries.len()))),
             Content::Compress { sources, .. } => ("compress", Some(format!("{} items", sources.len()))),
@@ -1621,8 +1657,12 @@ impl eframe::App for App {
         self.handle_messages(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // GPU buffers of closed 3D models are freed here, on the GL thread.
+        if let Some(gl) = frame.gl() {
+            model::empty_trash(gl);
+        }
         if self.hide_stage == 2 {
             self.hide_stage = 0;
             win::hide_window(self.hwnd);
@@ -1672,6 +1712,7 @@ impl eframe::App for App {
             }
             Content::Image(v) => v.ui(ui, content, self.settings.backdrop),
             Content::Pdf(v) => v.ui(ui, content, self.settings.zoom_value()),
+            Content::Model(v) => v.ui(ui, content),
             Content::Archive(v) => preview = v.ui(ui, content, self.settings.zoom_value()),
             Content::Compress { sources, out, .. } => {
                 let painter = ui.painter_at(content);
