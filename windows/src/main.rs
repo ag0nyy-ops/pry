@@ -5,6 +5,7 @@
 
 mod actions;
 mod app;
+mod archive;
 mod convert;
 mod detect;
 mod html;
@@ -27,6 +28,8 @@ const USAGE: &str = "pry [file]
   --unregister     remove it again
   --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav|png|jpg|webp>
                    convert next to the source (never overwrites), print progress, then exit
+  --extract <archive> [--password pw]
+                   extract next to the archive into a new folder, then exit
   --tray           start hidden in the tray (resident mode, used at sign-in)
   --quit           ask the resident pry to quit (before reinstalling)
   --bench-warm [file]
@@ -151,6 +154,49 @@ fn convert_cli(rest: &[std::ffi::OsString]) -> i32 {
     1
 }
 
+/// `pry --extract <archive> [--password pw]`: extract next to the archive,
+/// without a window. Returns the exit code.
+fn extract_cli(rest: &[std::ffi::OsString]) -> i32 {
+    let Some(file) = rest.first().map(PathBuf::from) else {
+        eprintln!("usage: pry --extract <archive> [--password <password>]");
+        return 2;
+    };
+    let password = rest.iter().position(|a| a == "--password").and_then(|i| rest.get(i + 1)).map(|p| p.to_string_lossy().into_owned());
+    let mut head = Vec::new();
+    let _ = std::fs::File::open(&file).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, detect::HEAD_LEN as u64), &mut head));
+    let ext = file.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let found = detect::detect(&head, &ext);
+    let Some(format) = archive::Format::from_detected(found.name, &file) else {
+        eprintln!("not an archive pry can open ({})", found.name);
+        return 2;
+    };
+    let total = archive::list(&file, format).ok().map(|e| e.iter().map(|x| x.size).sum::<u64>()).filter(|&t| t > 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = convert::Job::spawn(
+        &file,
+        "folder".into(),
+        move || {
+            let _ = tx.send(());
+        },
+        move |src, st, ca, ch, cb| archive::extract_all(src, format, password.as_deref(), total, st, ca, ch, cb).map(|(p, _)| p).map_err(|e| e.to_string()),
+    );
+    while rx.recv().is_ok() {
+        match job.state() {
+            convert::State::Finished(p) => {
+                println!("extracted to {}", p.display());
+                return 0;
+            }
+            convert::State::Failed(e) => {
+                eprintln!("couldn't extract: {e}");
+                return 1;
+            }
+            convert::State::Cancelled => return 1,
+            _ => {}
+        }
+    }
+    1
+}
+
 fn main() {
     let started = std::time::Instant::now();
     let started_ms = win::ms_since_process_start();
@@ -159,6 +205,10 @@ fn main() {
     if argv.first().is_some_and(|a| a == "--convert") {
         attach_console();
         std::process::exit(convert_cli(&argv[1..]));
+    }
+    if argv.first().is_some_and(|a| a == "--extract") {
+        attach_console();
+        std::process::exit(extract_cli(&argv[1..]));
     }
     let mut args = Args { file: None, bench: false, prestart: None, resident: None, tray: false };
     let mut bench_warm = false;

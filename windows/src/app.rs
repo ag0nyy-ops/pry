@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId,
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::actions::{self, Set, Settings};
+use crate::archive;
 use crate::convert;
 use crate::detect::{self, Kind};
 use crate::html;
@@ -42,6 +43,11 @@ enum Msg {
     Tray(resident::TrayCmd),
     /// A decoded picture. The texture is made on the UI thread.
     Picture { id: u64, decoded: picture::Decoded, format: &'static str },
+    Archive { id: u64, format: archive::Format, entries: Vec<archive::Entry> },
+    /// An entry pulled out of `archive` to look at.
+    Preview { file: PathBuf, archive: PathBuf },
+    /// A short note for the bar.
+    Notice(String),
 }
 
 enum Content {
@@ -51,6 +57,7 @@ enum Content {
     View(Viewer),
     Page(html::View),
     Image(picture::View),
+    Archive(archive::View),
 }
 
 pub struct App {
@@ -78,6 +85,12 @@ pub struct App {
     settings: Settings,
     /// The current or last conversion. It outlives switching files.
     convert_job: Option<convert::Job>,
+    /// Typed into the bar for an encrypted archive. Kept per window session.
+    archive_password: String,
+    /// Set when the archive needs a password (shows the field).
+    archive_needs_password: bool,
+    /// The archive a previewed entry came from, for "back".
+    return_to: Option<PathBuf>,
     /// This process is the session's resident pry: closing the window hides
     /// it to the tray instead of quitting.
     resident_on: bool,
@@ -224,6 +237,9 @@ impl App {
         // Square tooltips and menus, like the rest of the window.
         visuals.window_corner_radius = egui::CornerRadius::ZERO;
         visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+        for w in [&mut visuals.widgets.noninteractive, &mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
+            w.corner_radius = egui::CornerRadius::ZERO;
+        }
         cc.egui_ctx.set_visuals(visuals);
 
         let (tx, rx) = channel();
@@ -267,6 +283,9 @@ impl App {
                 deadline: Instant::now() + std::time::Duration::from_secs(10),
                 reply: None,
             }),
+            archive_password: String::new(),
+            archive_needs_password: false,
+            return_to: None,
             resident_on: false,
             tray: None,
             quitting: false,
@@ -350,6 +369,40 @@ impl App {
         }
     }
 
+    /// Extracts the open archive next to itself, with progress in the
+    /// convert row.
+    fn start_extract(&mut self, ctx: &egui::Context) {
+        let (Some(path), Content::Archive(v)) = (self.path.clone(), &self.content) else { return };
+        if v.encrypted && self.archive_password.is_empty() {
+            self.archive_needs_password = true;
+            self.notice = Some(("type the archive's password first".into(), Instant::now()));
+            return;
+        }
+        let (format, total) = (v.format, Some(v.total_size()).filter(|&t| t > 0));
+        let pw = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
+        let c = ctx.clone();
+        self.convert_job = Some(convert::Job::spawn(&path, "folder".into(), move || c.request_repaint(), move |src, st, ca, ch, cb| {
+            archive::extract_all(src, format, pw.as_deref(), total, st, ca, ch, cb).map(|(p, _)| p).map_err(|e| e.to_string())
+        }));
+        self.convert_open = true;
+    }
+
+    /// Double-click in an archive: pull that one file out and open it.
+    fn preview_entry(&mut self, ctx: &egui::Context, name: String) {
+        let (Some(path), Content::Archive(v)) = (self.path.clone(), &self.content) else { return };
+        let format = v.format;
+        let pw = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
+        let (tx, c) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let msg = match archive::extract_preview(&path, format, &name, pw.as_deref()) {
+                Ok(file) => Msg::Preview { file, archive: path },
+                Err(e) => Msg::Notice(format!("couldn't open {name}: {e}")),
+            };
+            let _ = tx.send(msg);
+            c.request_repaint();
+        });
+    }
+
     /// Ctrl+W or the close button: empty the window, then hide it.
     fn to_tray(&mut self, ctx: &egui::Context) {
         if let Some(p) = &self.player {
@@ -390,6 +443,7 @@ impl App {
     /// tray icon.
     fn shutdown(&mut self) {
         self.convert_job = None;
+        archive::clean_previews();
         self.content = Content::Empty;
         self.wave = None;
         self.player = None;
@@ -456,6 +510,8 @@ impl App {
         self.page_loaded = false;
         self.pending_page = None;
         self.notice = None;
+        self.return_to = None;
+        self.archive_needs_password = false;
         self.wave = None;
         self.wave_for = None;
         if let Some(p) = &self.player {
@@ -523,6 +579,24 @@ impl App {
                             let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
                         }
                     },
+                    Kind::Binary if archive::Format::from_detected(found.name, &path).is_some() => {
+                        let format = archive::Format::from_detected(found.name, &path).unwrap();
+                        match archive::list(&path, format) {
+                            Ok(entries) => {
+                                let _ = tx.send(Msg::Archive { id, format, entries });
+                            }
+                            // 7z with encrypted names: nothing to list until
+                            // the password is in, but it can still extract.
+                            Err(archive::Error::NeedPassword) => {
+                                let enc = archive::Entry { name: "(names are encrypted)".into(), size: 0, packed: None, dir: true, encrypted: true, link: false };
+                                let _ = tx.send(Msg::Archive { id, format, entries: vec![enc] });
+                            }
+                            Err(e) => {
+                                let banner = Some(format!("{}, shown as hex: pry couldn't read it ({e}).", found.name));
+                                let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
+                            }
+                        }
+                    }
                     Kind::Binary => {
                         let banner = Some(format!("{}, shown as hex. This version doesn't preview it yet.", found.name));
                         let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
@@ -633,6 +707,16 @@ impl App {
                 Msg::Picture { id, decoded, format } if id == self.open_id => {
                     self.content = Content::Image(picture::View::new(ctx, decoded, format.trim_end_matches(" image").to_string()));
                 }
+                Msg::Archive { id, format, entries } if id == self.open_id => {
+                    let v = archive::View::new(format, entries);
+                    self.archive_needs_password = v.encrypted;
+                    self.content = Content::Archive(v);
+                }
+                Msg::Notice(text) => self.notice = Some((text, Instant::now())),
+                Msg::Preview { file, archive } => {
+                    self.open(ctx, file);
+                    self.return_to = Some(archive);
+                }
                 Msg::Tray(cmd) => match cmd {
                     resident::TrayCmd::Open => self.hide_stage = 0,
                     resident::TrayCmd::ToggleResident => self.set_resident(ctx, !resident::enabled()),
@@ -702,6 +786,7 @@ impl App {
             Content::View(_) => Set::Text,
             Content::Page(_) => Set::Page,
             Content::Image(_) => Set::Image,
+            Content::Archive(_) => Set::Archive,
             Content::Empty | Content::Loading => Set::None,
         }
     }
@@ -859,7 +944,7 @@ impl App {
                 self.step_file(-1);
             }
         }
-        if matches!(self.action_set(), Set::Text | Set::Hex | Set::Page) {
+        if matches!(self.action_set(), Set::Text | Set::Hex | Set::Page | Set::Archive) {
             // Ctrl+= and Ctrl++ (Shift is ignored), plus the numpad keys.
             if pressed(Modifiers::COMMAND, Key::Equals) || pressed(Modifiers::COMMAND, Key::Plus) {
                 self.change_zoom(1);
@@ -988,7 +1073,38 @@ impl App {
         ui.painter().vline(sep_x, (rect.center().y - 7.0)..=(rect.center().y + 7.0), egui::Stroke::new(1.0, Color32::from_gray(48)));
         let mut row = BarRow { x: rect.min.x + 18.0, rect };
         let s = self.settings.clone();
+        // Looking at a file pulled out of an archive: one click back.
+        if let Some(back) = self.return_to.clone() {
+            let name = back.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if row.item(ui, "back", &format!("‹ {name}"), Item::Button { active: false, enabled: true }).clicked() {
+                self.open(ui.ctx(), back);
+                return;
+            }
+            row.gap();
+        }
         match set {
+            Set::Archive => {
+                // A failed try that wanted a password shows the field.
+                if let Some(convert::State::Failed(e)) = self.convert_job.as_ref().map(|j| j.state()) {
+                    if e.contains("password") {
+                        self.archive_needs_password = true;
+                    }
+                }
+                let mut go = row.item(ui, "extract", "extract all", Item::Button { active: false, enabled: self.convert_job.as_ref().is_none_or(|j| j.state().is_over()) }).clicked();
+                if self.archive_needs_password {
+                    row.gap();
+                    row.item(ui, "pw-label", "password", Item::Label);
+                    let r = Rect::from_min_size(Pos2::new(row.x, rect.center().y - 10.0), Vec2::new(170.0, 20.0));
+                    let resp = ui.put(r, egui::TextEdit::singleline(&mut self.archive_password).password(true).font(FontId::proportional(13.0)));
+                    row.x += 178.0;
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        go = true;
+                    }
+                }
+                if go {
+                    self.start_extract(ui.ctx());
+                }
+            }
             Set::Media => {
                 // Filled square = on, hollow = off, with the word next to it.
                 let looping = if s.looping { "\u{25A0} loop" } else { "\u{25A1} loop" };
@@ -1088,6 +1204,7 @@ impl App {
             Cancel,
             Show(PathBuf),
             Clear,
+            Extract,
         }
         let h = 34.0;
         let r = Rect::from_min_size(rect.min, Vec2::new(rect.width(), h));
@@ -1096,11 +1213,11 @@ impl App {
         if let Some(job) = &self.convert_job {
             let state = job.state();
             let src = job.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let ext = job.target.ext();
+            let what = job.label.clone();
             match &state {
                 convert::State::Probing | convert::State::Running { .. } => {
                     let pct = state.fraction().map(|f| format!("  {}%", (f * 100.0) as i32)).unwrap_or_default();
-                    row.item(ui, "conv-what", &format!("converting {src} to .{ext}{pct}"), Item::Label);
+                    row.item(ui, "conv-what", &format!("{src} → {what}{pct}"), Item::Label);
                     if row.item(ui, "conv-cancel", "cancel", Item::Button { active: false, enabled: true }).clicked() {
                         action = Do::Cancel;
                     }
@@ -1123,7 +1240,7 @@ impl App {
                     }
                 }
                 convert::State::Failed(e) => {
-                    row.item(ui, "conv-err", &format!("couldn't convert {src} to .{ext}: {e}"), Item::Value);
+                    row.item(ui, "conv-err", &format!("{src} → {what} failed: {e}"), Item::Value);
                     if row.item(ui, "conv-ok", "ok", Item::Button { active: false, enabled: true }).clicked() {
                         action = Do::Clear;
                     }
@@ -1159,6 +1276,11 @@ impl App {
             }
             row.gap();
             row.item(ui, "conv-where", "saved next to the file", Item::Label);
+        } else if let (Content::Archive(_), Some(p)) = (&self.content, &self.path) {
+            let folder = archive::folder_name(p);
+            if row.item(ui, "conv-extract", &format!("extract all to {folder}/"), Item::Button { active: false, enabled: true }).clicked() {
+                action = Do::Extract;
+            }
         } else if matches!(self.content, Content::Image(_)) && self.path.is_some() {
             row.item(ui, "conv-to", "to", Item::Label);
             for &t in convert::IMAGE_TARGETS {
@@ -1194,6 +1316,7 @@ impl App {
             }
             Do::Show(p) => convert::show_in_folder(&p),
             Do::Clear => self.convert_job = None,
+            Do::Extract => self.start_extract(ui.ctx()),
         }
         h
     }
@@ -1289,6 +1412,7 @@ impl App {
             Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
             Content::Page(_) => ("html", None),
             Content::Image(v) => ("image", Some(format!("{} x {} {} via {}", v.full[0], v.full[1], v.format, v.via))),
+            Content::Archive(v) => ("archive", Some(format!("{}, {} entries", v.format.label(), v.entries.len()))),
         };
         let settled = match view {
             "loading" => false,
@@ -1376,6 +1500,7 @@ impl eframe::App for App {
             self.toggle_fullscreen(&ctx);
         }
 
+        let mut preview = None;
         match &mut self.content {
             Content::Empty => Self::empty_hint(ui, content),
             Content::Loading => {}
@@ -1386,6 +1511,7 @@ impl eframe::App for App {
                 v.ui(ui, content)
             }
             Content::Image(v) => v.ui(ui, content, self.settings.backdrop),
+            Content::Archive(v) => preview = v.ui(ui, content, self.settings.zoom_value()),
             Content::Page(v) => {
                 v.set_zoom(self.settings.zoom_value() as f64);
                 let ppp = ctx.pixels_per_point();
@@ -1393,6 +1519,9 @@ impl eframe::App for App {
                 let (w, h) = ((content.width() * ppp).round() as i32, (content.height() * ppp).round() as i32);
                 v.place(x, y, w, h, true);
             }
+        }
+        if let Some(name) = preview {
+            self.preview_entry(&ctx, name);
         }
         self.give_wid();
         if self.pending_page.is_some() && win::is_visible(self.hwnd) {
