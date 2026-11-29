@@ -167,6 +167,118 @@ mod wic {
 }
 
 // ---------------------------------------------------------------------------
+// Animation (v0.6): gif, apng and animated webp, decoded frame by frame.
+
+/// Memory cap for all frames together; longer animations stop at the cap.
+pub const MAX_ANIM_BYTES: u64 = 512 << 20;
+
+pub struct Frames {
+    /// Full-canvas RGBA frames and how long each shows, in ms.
+    pub frames: Vec<(Vec<u8>, u32)>,
+    pub width: u32,
+    pub height: u32,
+    /// Frames in the file, when more than were kept.
+    pub cut_at: Option<usize>,
+}
+
+/// `None` when the file isn't animated (or isn't gif/png/webp), so the still
+/// decoder handles it.
+pub fn decode_animation(path: &Path) -> Option<Result<Frames, String>> {
+    use image::AnimationDecoder;
+    let head = {
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut h = [0u8; 16];
+        std::io::Read::read(&mut f, &mut h).ok()?;
+        h
+    };
+    let reader = || std::io::BufReader::new(std::fs::File::open(path).ok().unwrap());
+    let frames: Box<dyn Iterator<Item = image::ImageResult<image::Frame>>> = if head.starts_with(b"GIF8") {
+        Box::new(image::codecs::gif::GifDecoder::new(reader()).ok()?.into_frames().into_iter())
+    } else if head.starts_with(b"\x89PNG") {
+        let d = image::codecs::png::PngDecoder::new(reader()).ok()?;
+        if !d.is_apng().ok()? {
+            return None;
+        }
+        Box::new(d.apng().ok()?.into_frames().into_iter())
+    } else if head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
+        let d = image::codecs::webp::WebPDecoder::new(reader()).ok()?;
+        if !d.has_animation() {
+            return None;
+        }
+        Box::new(d.into_frames().into_iter())
+    } else {
+        return None;
+    };
+    let mut out = Vec::new();
+    let (mut w, mut h, mut bytes, mut total) = (0, 0, 0u64, 0usize);
+    let mut cut = false;
+    for f in frames {
+        let f = match f {
+            Ok(f) => f,
+            Err(e) if out.is_empty() => return Some(Err(e.to_string())),
+            Err(_) => break,
+        };
+        total += 1;
+        if cut {
+            continue;
+        }
+        let (n, d) = f.delay().numer_denom_ms();
+        // Browsers treat 0 and 10 ms as 100 ms; so does pry.
+        let ms = if d == 0 { 100 } else { n / d };
+        let ms = if ms <= 10 { 100 } else { ms };
+        let buf = f.into_buffer();
+        (w, h) = (buf.width(), buf.height());
+        if w > MAX_SIDE || h > MAX_SIDE {
+            return None;
+        }
+        bytes += buf.as_raw().len() as u64;
+        if bytes > MAX_ANIM_BYTES {
+            cut = true;
+            continue;
+        }
+        out.push((buf.into_raw(), ms));
+    }
+    if out.len() < 2 {
+        return None;
+    }
+    let cut_at = (total > out.len()).then_some(total);
+    Some(Ok(Frames { frames: out, width: w, height: h, cut_at }))
+}
+
+pub struct Anim {
+    pub textures: Vec<egui::TextureHandle>,
+    pub delays: Vec<u32>,
+    pub playing: bool,
+    pub frame: usize,
+    next_at: std::time::Instant,
+    pub cut_at: Option<usize>,
+}
+
+impl Anim {
+    /// Advances the frame clock; returns how long until the next frame.
+    fn tick(&mut self) -> Option<std::time::Duration> {
+        if !self.playing {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        while now >= self.next_at {
+            self.frame = (self.frame + 1) % self.textures.len();
+            self.next_at += std::time::Duration::from_millis(self.delays[self.frame] as u64);
+            // After a long stall (window hidden), don't race to catch up.
+            if now.duration_since(self.next_at).as_secs() > 1 {
+                self.next_at = now;
+            }
+        }
+        Some(self.next_at - now)
+    }
+
+    pub fn toggle(&mut self) {
+        self.playing = !self.playing;
+        self.next_at = std::time::Instant::now() + std::time::Duration::from_millis(self.delays[self.frame] as u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The view
 
 /// Background behind transparent pixels.
@@ -231,6 +343,8 @@ pub struct View {
     pub pan: Vec2,
     /// The scale actually used last frame, for stepping out of fit.
     pub shown_scale: f32,
+    /// Set for animated gif, apng and webp (v0.6).
+    pub anim: Option<Anim>,
 }
 
 impl View {
@@ -247,6 +361,34 @@ impl View {
             zoom: None,
             pan: Vec2::ZERO,
             shown_scale: 1.0,
+            anim: None,
+        }
+    }
+
+    /// An animation: one texture per frame, playing from the start.
+    pub fn animated(ctx: &egui::Context, f: Frames, format: String) -> View {
+        let textures: Vec<egui::TextureHandle> = f
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(i, (rgba, _))| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], rgba);
+                ctx.load_texture(format!("anim-{i}"), img, egui::TextureOptions::LINEAR)
+            })
+            .collect();
+        let delays: Vec<u32> = f.frames.iter().map(|x| x.1).collect();
+        let first = delays[0];
+        View {
+            texture: textures[0].clone(),
+            size: [f.width, f.height],
+            full: [f.width, f.height],
+            frames: textures.len() as u32,
+            via: "image crate",
+            format,
+            zoom: None,
+            pan: Vec2::ZERO,
+            shown_scale: 1.0,
+            anim: Some(Anim { textures, delays, playing: true, frame: 0, next_at: std::time::Instant::now() + std::time::Duration::from_millis(first as u64), cut_at: f.cut_at }),
         }
     }
 
@@ -313,15 +455,31 @@ impl View {
             }
             Backdrop::Checker => checker(&painter, img_rect.intersect(rect)),
         }
-        painter.image(self.texture.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        let tex = match &mut self.anim {
+            Some(a) => {
+                if let Some(wait) = a.tick() {
+                    ui.ctx().request_repaint_after(wait);
+                }
+                a.textures[a.frame].id()
+            }
+            None => self.texture.id(),
+        };
+        painter.image(tex, img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 
         // One plain line of facts, bottom left.
         let mut info = format!("{} × {} · {}", self.full[0], self.full[1], self.format);
         if self.size != self.full {
             info.push_str(&format!(" · shown at {} × {}", self.size[0], self.size[1]));
         }
-        if self.frames > 1 {
-            info.push_str(&format!(" · first frame of {}", self.frames));
+        match &self.anim {
+            Some(a) => {
+                info.push_str(&format!(" · frame {} of {}", a.frame + 1, a.textures.len()));
+                if let Some(n) = a.cut_at {
+                    info.push_str(&format!(" (of {n}; the rest is over the memory cap)"));
+                }
+            }
+            None if self.frames > 1 => info.push_str(&format!(" · first frame of {}", self.frames)),
+            None => {}
         }
         let pos = rect.left_bottom() + Vec2::new(12.0, -10.0);
         let galley = painter.layout_no_wrap(info, FontId::monospace(12.0), Color32::from_gray(200));
@@ -496,5 +654,32 @@ mod tests {
             let d = decode(Path::new(&p)).expect("heic decodes");
             assert!(d.width > 0 && d.height > 0);
         }
+    }
+
+    #[test]
+    fn gif_animation_frames_and_delays() {
+        let dir = std::env::temp_dir().join(format!("pry-anim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.gif");
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(f);
+            enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+            for (i, ms) in [(0u8, 50u32), (1, 0), (2, 200)] {
+                let img = image::RgbaImage::from_pixel(4, 3, image::Rgba([i * 100, 0, 0, 255]));
+                let frame = image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(ms, 1));
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        let f = decode_animation(&path).expect("animated").expect("decodes");
+        assert_eq!((f.width, f.height, f.frames.len()), (4, 3, 3));
+        let delays: Vec<u32> = f.frames.iter().map(|x| x.1).collect();
+        assert_eq!(delays, vec![50, 100, 200], "0 ms shows as 100 ms, like browsers");
+        assert_eq!(f.frames[1].0[0], 100, "frames keep their own pixels");
+        // A still png isn't an animation.
+        let png = dir.join("s.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255])).save(&png).unwrap();
+        assert!(decode_animation(&png).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
