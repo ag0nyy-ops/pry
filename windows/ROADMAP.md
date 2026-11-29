@@ -14,6 +14,7 @@ What's built, what's next, and the decisions already made for later versions, so
 | — | resident mode: about 20 ms warm from launch to first frame | [docs/resident.md](../docs/resident.md) |
 | v0.4 (1/3) | image viewer; png/jpg/webp conversion | [docs/image-viewer.md](../docs/image-viewer.md) |
 | v0.4 (2/3) | archives: list, preview, extract (zip, 7z, tar.*, rar, cab, iso) | [docs/archives.md](../docs/archives.md) |
+| v0.4 (3/3) | compressing: zip, 7z (AES-256), tar.*; Compress with pry (HKCU) | [docs/archives.md](../docs/archives.md#compressing) |
 
 ## Resident mode (built, as asked)
 
