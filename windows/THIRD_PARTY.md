@@ -36,6 +36,8 @@ BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes. Pin a dated `a
 | lottie-web `lottie_light.min.js` | 5.12.2, SHA-256 pinned in fetch-deps.ps1 | MIT (`LOTTIE-LICENSE.txt` shipped next to it) | https://github.com/airbnb/lottie-web | plays Lottie animations on pry's wrapper page; the light build has no expression support |
 | `psd`, `asefile` | 0.3, 0.3 | MIT OR Apache-2.0 / MIT | crates.io | psd composites, aseprite frames |
 | `gltf`, `tobj`, `stl_io` | 1.4, 4, 0.11 | MIT OR Apache-2.0 / MIT / MIT | crates.io | read gltf/glb, obj and stl models |
+| `ropey` | 1.6 | MIT | https://crates.io/crates/ropey | the editor's text buffer |
+| `tree-sitter` + grammars (rust, python, javascript, typescript, json, c, cpp, go, java, c-sharp, html, css, bash, toml-ng, yaml, ruby, lua) | 0.27 / 0.23–0.25 | MIT | https://tree-sitter.github.io | parsing for shading and syntax errors; the grammars are C, compiled into pry.exe |
 | `quick-xml` | 0.42 | MIT | https://crates.io/crates/quick-xml | reads docx, pptx, odt, odp and epub XML |
 | `calamine` | 0.38 | MIT | https://crates.io/crates/calamine | reads xlsx, xls and ods |
 | `cfb` | 0.16 | MIT | https://crates.io/crates/cfb | opens legacy OLE files (doc, ppt) |
