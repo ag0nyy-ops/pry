@@ -1,4 +1,4 @@
-// pry Â· Â© 2026 Jay Â· https://github.com/ag0nyy-ops/pry Â· MIT, see LICENSE
+// pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
 //! The window: a black tab bar with `convert`, and the content below it.
 
 use std::io::Read;
@@ -174,7 +174,7 @@ impl BarRow {
         self.x += 11.0;
     }
 
-    /// "âˆ’  value  +": the ends step, the value resets.
+    /// "−  value  +": the ends step, the value resets.
     fn stepper(&mut self, ui: &mut egui::Ui, id: &str, value: &str, at_min: bool, at_max: bool) -> i32 {
         let mut out = 0;
         if self.item(ui, &format!("{id}-"), "\u{2212}", Item::Button { active: false, enabled: !at_min }).clicked() {
