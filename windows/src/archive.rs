@@ -730,6 +730,236 @@ impl View {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Compressing (v0.4, part 3). pry writes zip, 7z and the tar family; never rar.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Out {
+    Zip,
+    SevenZ,
+    Tar,
+    TarGz,
+    TarXz,
+    TarZst,
+    TarBz2,
+}
+
+pub const OUTS: &[Out] = &[Out::Zip, Out::SevenZ, Out::Tar, Out::TarGz, Out::TarXz, Out::TarZst, Out::TarBz2];
+
+impl Out {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Out::Zip => "zip",
+            Out::SevenZ => "7z",
+            Out::Tar => "tar",
+            Out::TarGz => "tar.gz",
+            Out::TarXz => "tar.xz",
+            Out::TarZst => "tar.zst",
+            Out::TarBz2 => "tar.bz2",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Out> {
+        let s = s.trim_start_matches('.').to_ascii_lowercase();
+        let s = match s.as_str() {
+            "tgz" => "tar.gz",
+            "txz" => "tar.xz",
+            "tzst" => "tar.zst",
+            "tbz2" | "tbz" => "tar.bz2",
+            other => other,
+        };
+        OUTS.iter().copied().find(|o| o.ext() == s)
+    }
+
+    /// Only 7z takes a password (AES-256, file names encrypted too).
+    pub fn takes_password(self) -> bool {
+        self == Out::SevenZ
+    }
+}
+
+/// Files and folders to pack, with their names inside the archive. Links
+/// and other reparse points are skipped, so nothing outside is pulled in
+/// and loops can't happen.
+pub fn gather(sources: &[PathBuf]) -> Result<Vec<(PathBuf, String, bool)>, Error> {
+    fn walk(path: &Path, name: String, out: &mut Vec<(PathBuf, String, bool)>) -> std::io::Result<()> {
+        let md = std::fs::symlink_metadata(path)?;
+        if md.file_type().is_symlink() {
+            return Ok(());
+        }
+        if md.is_dir() {
+            out.push((path.to_path_buf(), format!("{name}/"), true));
+            let mut kids: Vec<_> = std::fs::read_dir(path)?.flatten().collect();
+            kids.sort_by_key(|e| e.file_name());
+            for k in kids {
+                walk(&k.path(), format!("{name}/{}", k.file_name().to_string_lossy()), out)?;
+            }
+        } else if md.is_file() {
+            out.push((path.to_path_buf(), name, false));
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for s in sources {
+        let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| Error::Other(format!("can't pack {}", s.display())))?;
+        walk(s, name, &mut out).map_err(other)?;
+    }
+    Ok(out)
+}
+
+/// Archive name for these sources: one item gives its own name (a file
+/// without its extension), several give their folder's name.
+pub fn archive_stem(sources: &[PathBuf]) -> String {
+    match sources {
+        [one] if one.is_dir() => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into()),
+        [one] => one.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into()),
+        many => many
+            .first()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".into()),
+    }
+}
+
+/// Packs `sources` into a new archive next to the first one, through a
+/// hidden temp file renamed at the end. Returns the archive's path.
+pub fn compress(sources: &[PathBuf], out: Out, password: Option<&str>, state: &Mutex<State>, cancel: &AtomicBool, on_change: &dyn Fn()) -> Result<PathBuf, Error> {
+    let first = sources.first().ok_or_else(|| Error::Other("nothing to compress".into()))?;
+    let dir = first.parent().ok_or_else(|| Error::Other("no folder to write into".into()))?.to_path_buf();
+    let items = gather(sources)?;
+    let total: u64 = items.iter().filter(|i| !i.2).filter_map(|i| std::fs::metadata(&i.0).ok()).map(|m| m.len()).sum();
+    let stem = archive_stem(sources);
+    let tmp = crate::convert::temp_output(&dir, &stem, out.ext());
+    let mut p = Progress { state, cancel, on_change, done: 0, total: Some(total), last: std::time::Instant::now() };
+    let res = write_archive(&tmp, out, &items, password.filter(|_| out.takes_password()), &mut p);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("tar-tmp"));
+        return Err(e);
+    }
+    let fin = crate::convert::unique_output(&dir, &stem, out.ext());
+    std::fs::rename(&tmp, &fin).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        Error::Other(format!("couldn't save {}: {e}", fin.display()))
+    })?;
+    Ok(fin)
+}
+
+/// Reads `path` into `w`, counting progress.
+fn pump(p: &mut Progress, path: &Path, w: &mut dyn Write) -> Result<(), Error> {
+    let mut f = File::open(path).map_err(other)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(other)?;
+        if n == 0 {
+            return Ok(());
+        }
+        w.write_all(&buf[..n]).map_err(other)?;
+        p.add(n as u64).map_err(other)?;
+    }
+}
+
+/// A reader that counts progress, for writers that pull (7z, zstd).
+struct Counting<'a, 'b> {
+    inner: File,
+    p: &'a mut Progress<'b>,
+}
+
+impl Read for Counting<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.p.add(n as u64)?;
+        Ok(n)
+    }
+}
+
+fn write_archive(tmp: &Path, out: Out, items: &[(PathBuf, String, bool)], password: Option<&str>, p: &mut Progress) -> Result<(), Error> {
+    let file = std::io::BufWriter::new(File::create(tmp).map_err(other)?);
+    match out {
+        Out::Zip => {
+            let mut z = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true);
+            for (path, name, dir) in items {
+                if *dir {
+                    z.add_directory(name.as_str(), opts).map_err(other)?;
+                } else {
+                    z.start_file(name.as_str(), opts).map_err(other)?;
+                    pump(p, path, &mut z)?;
+                }
+            }
+            z.finish().map_err(other)?.flush().map_err(other)
+        }
+        Out::SevenZ => {
+            let mut w = sevenz_rust2::ArchiveWriter::new(file).map_err(other)?;
+            if let Some(pw) = password {
+                w.set_content_methods(vec![
+                    sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::from(pw)).into(),
+                    sevenz_rust2::EncoderMethod::LZMA2.into(),
+                ]);
+                w.set_encrypt_header(true);
+            }
+            for (path, name, dir) in items {
+                let entry = sevenz_rust2::ArchiveEntry::from_path(path, name.trim_end_matches('/').to_string());
+                if *dir {
+                    w.push_archive_entry::<File>(entry, None).map_err(other)?;
+                } else {
+                    let r = Counting { inner: File::open(path).map_err(other)?, p };
+                    w.push_archive_entry(entry, Some(r)).map_err(other)?;
+                }
+            }
+            w.finish().map_err(other)?.flush().map_err(other)
+        }
+        Out::Tar => {
+            let mut w = tar_into(file, items, p)?;
+            w.flush().map_err(other)
+        }
+        Out::TarGz => {
+            let gz = tar_into(flate2::write::GzEncoder::new(file, flate2::Compression::default()), items, p)?;
+            gz.finish().map_err(other)?.flush().map_err(other)
+        }
+        Out::TarBz2 => {
+            let bz = tar_into(bzip2::write::BzEncoder::new(file, bzip2::Compression::best()), items, p)?;
+            bz.finish().map_err(other)?.flush().map_err(other)
+        }
+        Out::TarXz => {
+            let xz = lzma_rust2::XzWriter::new(file, lzma_rust2::XzOptions::with_preset(6)).map_err(other)?;
+            let xz = tar_into(xz, items, p)?;
+            xz.finish().map_err(other)?.flush().map_err(other)
+        }
+        Out::TarZst => {
+            // ruzstd's encoder pulls from a reader and only has its Fastest
+            // level so far (the others are unimplemented): write the tar first,
+            // then compress it.
+            let plain = tmp.with_extension("tar-tmp");
+            {
+                let mut w = tar_into(std::io::BufWriter::new(File::create(&plain).map_err(other)?), items, p)?;
+                w.flush().map_err(other)?;
+            }
+            let mut file = file;
+            ruzstd::encoding::compress(BufReader::new(File::open(&plain).map_err(other)?), &mut file, ruzstd::encoding::CompressionLevel::Fastest);
+            let _ = std::fs::remove_file(&plain);
+            file.flush().map_err(other)
+        }
+    }
+}
+
+fn tar_into<W: Write>(w: W, items: &[(PathBuf, String, bool)], p: &mut Progress) -> Result<W, Error> {
+    let mut b = tar::Builder::new(w);
+    b.follow_symlinks(false);
+    for (path, name, dir) in items {
+        if *dir {
+            b.append_dir(name.trim_end_matches('/'), path).map_err(other)?;
+        } else {
+            let mut h = tar::Header::new_gnu();
+            let md = std::fs::metadata(path).map_err(other)?;
+            h.set_metadata(&md);
+            h.set_size(md.len());
+            let r = Counting { inner: File::open(path).map_err(other)?, p };
+            b.append_data(&mut h, name, r).map_err(other)?;
+        }
+    }
+    b.into_inner().map_err(other)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,5 +1093,63 @@ mod tests {
         let (out, _) = run_extract(&path, Format::Single(Comp::Gz), None).unwrap();
         assert_eq!(std::fs::read(out.join("notes.txt")).unwrap(), b"just text");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn pack_dir(d: &Path) -> PathBuf {
+        let src = d.join("folder");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("sub").join("b.bin"), vec![7u8; 100_000]).unwrap();
+        src
+    }
+
+    fn run_compress(src: &Path, out: Out, pw: Option<&str>) -> PathBuf {
+        let (st, ca) = (Mutex::new(State::Probing), AtomicBool::new(false));
+        compress(&[src.to_path_buf()], out, pw, &st, &ca, &|| {}).unwrap()
+    }
+
+    #[test]
+    fn every_output_format_round_trips() {
+        for out in OUTS {
+            let d = tmp(&format!("pack-{}", out.ext().replace('.', "-")));
+            let src = pack_dir(&d);
+            let archive = run_compress(&src, *out, None);
+            assert_eq!(archive, d.join(format!("folder.{}", out.ext())), "{out:?}");
+            let head = std::fs::read(&archive).unwrap();
+            let found = crate::detect::detect(&head[..head.len().min(crate::detect::HEAD_LEN)], out.ext().rsplit('.').next().unwrap());
+            let format = Format::from_detected(found.name, &archive).unwrap_or_else(|| panic!("{out:?} not readable: {found:?}"));
+            let names: Vec<String> = list(&archive, format).unwrap().into_iter().filter(|e| !e.dir).map(|e| e.name).collect();
+            assert!(names.iter().any(|n| n.ends_with("folder/a.txt")), "{out:?}: {names:?}");
+            std::fs::remove_dir_all(&src).unwrap();
+            let (back, _) = run_extract(&archive, format, None).unwrap();
+            assert_eq!(std::fs::read(back.join("folder").join("a.txt")).unwrap(), b"alpha", "{out:?}");
+            assert_eq!(std::fs::read(back.join("folder").join("sub").join("b.bin")).unwrap().len(), 100_000, "{out:?}");
+            // A second archive never replaces the first.
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("a.txt"), b"x").unwrap();
+            assert_eq!(run_compress(&src, *out, None), d.join(format!("folder (1).{}", out.ext())));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn seven_z_with_password_hides_names_and_needs_it() {
+        let d = tmp("pack-7z-aes");
+        let src = pack_dir(&d);
+        let archive = run_compress(&src, Out::SevenZ, Some("hunter2"));
+        assert_eq!(list(&archive, Format::SevenZ).unwrap_err(), Error::NeedPassword);
+        assert_eq!(run_extract(&archive, Format::SevenZ, None).unwrap_err(), Error::NeedPassword);
+        assert!(run_extract(&archive, Format::SevenZ, Some("wrong")).is_err());
+        let (back, _) = run_extract(&archive, Format::SevenZ, Some("hunter2")).unwrap();
+        assert_eq!(std::fs::read(back.join("folder").join("a.txt")).unwrap(), b"alpha");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn out_names_parse() {
+        assert_eq!(Out::parse("tgz"), Some(Out::TarGz));
+        assert_eq!(Out::parse(".7Z"), Some(Out::SevenZ));
+        assert_eq!(Out::parse("rar"), None, "pry never writes rar");
+        assert_eq!(archive_stem(&[PathBuf::from(r"C:\a\photo.jpg")]), "photo");
     }
 }
