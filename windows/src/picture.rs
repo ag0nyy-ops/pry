@@ -442,4 +442,59 @@ mod tests {
         assert!(decode(&dir.join("missing.png")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Regression: images must route to the viewer and decode, per format,
+    /// through the same steps the open thread takes (detect, then decode).
+    fn opens_as_image(ext: &str, write: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("pry-open-{ext}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("sample.{ext}"));
+        write(&path);
+        let head = std::fs::read(&path).unwrap();
+        let found = crate::detect::detect(&head[..head.len().min(crate::detect::HEAD_LEN)], ext);
+        assert_eq!(found.kind, crate::detect::Kind::Image, "{ext} detected as {found:?}");
+        let d = decode(&path).unwrap_or_else(|e| panic!("{ext} didn't decode: {e}"));
+        assert_eq!((d.width, d.height), (8, 6), "{ext}");
+        assert_eq!(d.via, "Windows Imaging Component", "{ext} should use the OS decoder");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn sample_rgba() -> image::RgbaImage {
+        image::RgbaImage::from_fn(8, 6, |x, y| image::Rgba([(x * 30) as u8, (y * 40) as u8, 128, 255]))
+    }
+
+    #[test]
+    fn png_opens() {
+        opens_as_image("png", |p| sample_rgba().save(p).unwrap());
+    }
+
+    #[test]
+    fn jpg_opens() {
+        opens_as_image("jpg", |p| image::DynamicImage::ImageRgba8(sample_rgba()).to_rgb8().save(p).unwrap());
+    }
+
+    #[test]
+    fn gif_opens() {
+        opens_as_image("gif", |p| sample_rgba().save(p).unwrap());
+    }
+
+    #[test]
+    fn webp_opens() {
+        opens_as_image("webp", |p| sample_rgba().save(p).unwrap());
+    }
+
+    #[test]
+    fn heic_routes_to_the_viewer() {
+        // No HEIC encoder exists to make one here; check routing by header.
+        let mut head = vec![0, 0, 0, 0x18];
+        head.extend_from_slice(b"ftypmif1\0\0\0\0mif1heic");
+        assert_eq!(crate::detect::detect(&head, "heic").kind, crate::detect::Kind::Image);
+        assert_eq!(crate::detect::detect(&head, "HEIC").kind, crate::detect::Kind::Image);
+        // With a real file (PRY_TEST_HEIC=path), it must decode too. That
+        // needs Windows' HEIF codec, which CI machines may not have.
+        if let Some(p) = std::env::var_os("PRY_TEST_HEIC") {
+            let d = decode(Path::new(&p)).expect("heic decodes");
+            assert!(d.width > 0 && d.height > 0);
+        }
+    }
 }

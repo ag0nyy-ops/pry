@@ -75,7 +75,8 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Every extension pry offers itself for in "Open with". The list matches
-/// what pry actually opens well: media, text and code, and pages (v0.2).
+/// what pry actually opens well: media, text and code, pages (v0.2) and
+/// images (v0.4).
 pub const OPEN_WITH: &[&str] = &[
     "ogg", "oga", "opus", "spx", "mka", "weba", "wma", "ape", "wv", "tta", "tak", "mpc", "ac3", "eac3", "dts", "amr",
     "dsf", "dff", "mod", "xm", "s3m", "it", "mp3", "wav", "flac", "aac", "m4a", "m4b", "aif", "aiff", "caf", "au",
@@ -83,6 +84,9 @@ pub const OPEN_WITH: &[&str] = &[
     "ts", "rm", "rmvb", "divx", "mxf", "nut", "ivf", "y4m", "dv", "wtv", "nsv", "amv", "mp4", "m4v", "mov", "3gp",
     "3g2", "txt", "md", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
     "srt", "ass", "ssa", "vtt", "html", "htm", "xhtml", "svg", "mht", "mhtml",
+    // Images (v0.4). heic, avif, jxl and raw need their Windows codecs.
+    "png", "apng", "jpg", "jpeg", "jfif", "gif", "bmp", "dib", "tif", "tiff", "webp", "ico", "avif", "heic", "heif", "jxl",
+    "tga", "hdr", "exr", "qoi", "pbm", "pgm", "ppm", "pnm", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
 ];
 
 const APP_KEY: &str = r"Software\Classes\Applications\pry.exe";
@@ -143,6 +147,14 @@ fn notify_shell() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_are_offered_in_open_with() {
+        // Regression: v0.4's viewer shipped without registering any image type.
+        for ext in ["png", "jpg", "jpeg", "gif", "webp", "heic", "avif", "bmp", "tiff"] {
+            assert!(OPEN_WITH.contains(&ext), "{ext} missing from Open with");
+        }
+    }
 
     #[test]
     fn natural_order() {
