@@ -48,6 +48,7 @@ Click or drag on the waveform to seek.
 - **Waveform**: playback starts first. Then a bundled `ffmpeg` process (started with an argument array, never a shell string) decodes 8 kHz mono, and pry keeps one min/max pair per 32 ms, merged down to about one pair per pixel when drawing. Peaks show up as they decode and are cached in `%LOCALAPPDATA%\pry\peaks`, keyed by path, size and modification time.
 - **Pages** (html, htm, xhtml, svg, mht, mhtml) render in WebView2, which starts only when a page opens and only once the window is visible. JavaScript is off, every response carries a Content-Security-Policy that allows only pry's own `http://pry.localhost` origin, and that origin is answered by pry from the page's folder, so nothing is ever fetched from the network. Links out of the file aren't followed. MHTML archives are parsed by pry and served part by part. Spec: [docs/html-viewer.md](../docs/html-viewer.md).
 - **Images** decode through Windows Imaging Component first (the OS's own codecs, plus HEIC, AVIF and RAW where those extensions are installed), then the `image` crate for tga, hdr, exr, qoi and netpbm. EXIF orientation is applied, and huge images are scaled to 8192 px / 40 MP while decoding. Spec: [docs/image-viewer.md](../docs/image-viewer.md).
+- **3D**: gltf/glb, obj, stl, ply, off and 3mf, rendered on the GPU into pry's own framebuffer (orbit, zoom, reset). Spec: [docs/model-viewer.md](../docs/model-viewer.md).
 - **2D art**: psd composites, the merged or preview image inside ora, kra, sketch, procreate and clip files, aseprite frames, svgz, and pry's own sgi, dpx and cineon decoders. Spec: [docs/art.md](../docs/art.md).
 - **Animation**: gif, apng and animated webp play in the image viewer (512 MB frame cap). Lottie (.json, .lottie) plays with lottie-web's light player, which has no expression support, on the only page where JavaScript is on. Spec: [docs/animation.md](../docs/animation.md).
 - **Documents**: pdf is drawn by Windows' own renderer, page by page, as images (no PDF scripts can run). docx, odt, pptx, odp, xlsx, xls, ods, rtf, legacy doc and ppt, and epub are turned into plain HTML by pry and shown with scripts off and no network. Spec: [docs/documents.md](../docs/documents.md).
@@ -86,42 +87,42 @@ Every extension from the spec. A row says `works` only if a real sample was open
 
 | ext | status | why |
 | --- | --- | --- |
-| `ogg` | works | plays, waveform; audio in 75 ms |
-| `oga` | works | plays, waveform; audio in 73 ms |
-| `opus` | works | plays, waveform; audio in 76 ms |
+| `ogg` | works | plays, waveform; audio in 73 ms |
+| `oga` | works | plays, waveform; audio in 72 ms |
+| `opus` | works | plays, waveform; audio in 78 ms |
 | `spx` | not supported | no sample: the bundled ffmpeg can't write one |
-| `mka` | works | plays, waveform; audio in 77 ms |
-| `weba` | works | plays, waveform; audio in 82 ms |
-| `wma` | works | plays, waveform; audio in 78 ms |
+| `mka` | works | plays, waveform; audio in 74 ms |
+| `weba` | works | plays, waveform; audio in 78 ms |
+| `wma` | works | plays, waveform; audio in 76 ms |
 | `ape` | not supported | no sample: the bundled ffmpeg can't write one |
-| `wv` | works | plays, waveform; audio in 72 ms |
-| `tta` | works | plays, waveform; audio in 79 ms |
+| `wv` | works | plays, waveform; audio in 77 ms |
+| `tta` | works | plays, waveform; audio in 76 ms |
 | `tak` | not supported | no sample: the bundled ffmpeg can't write one |
 | `mpc` | not supported | no sample: the bundled ffmpeg can't write one |
-| `ac3` | works | plays, waveform; audio in 79 ms |
-| `eac3` | works | plays, waveform; audio in 83 ms |
-| `dts` | works | plays, waveform; audio in 78 ms |
+| `ac3` | works | plays, waveform; audio in 83 ms |
+| `eac3` | works | plays, waveform; audio in 80 ms |
+| `dts` | works | plays, waveform; audio in 93 ms |
 | `dtshd` | not supported | no sample: the bundled ffmpeg can't write one |
 | `amr` | works | plays, waveform; audio in 80 ms |
-| `ra` | works | plays, waveform; audio in 70 ms |
+| `ra` | works | plays, waveform; audio in 74 ms |
 | `dsf` | not supported | no sample: the bundled ffmpeg can't write one |
 | `dff` | not supported | no sample: the bundled ffmpeg can't write one |
 | `shn` | not supported | no sample: the bundled ffmpeg can't write one |
-| `voc` | works | plays, waveform; audio in 72 ms |
+| `voc` | works | plays, waveform; audio in 77 ms |
 | `mod` | not supported | no sample: the bundled ffmpeg can't write one |
 | `xm` | not supported | no sample: the bundled ffmpeg can't write one |
 | `s3m` | not supported | no sample: the bundled ffmpeg can't write one |
 | `it` | not supported | no sample: the bundled ffmpeg can't write one |
 | `mp3` | works | plays, waveform; audio in 74 ms |
-| `wav` | works | plays, waveform; audio in 128 ms |
-| `flac` | works | plays, waveform; audio in 82 ms |
+| `wav` | works | plays, waveform; audio in 124 ms |
+| `flac` | works | plays, waveform; audio in 76 ms |
 | `aac` | works | plays, waveform; audio in 76 ms |
-| `m4a` | works | plays, waveform; audio in 73 ms |
-| `m4b` | works | plays, waveform; audio in 73 ms |
-| `aif` | works | plays, waveform; audio in 75 ms |
-| `aiff` | works | plays, waveform; audio in 74 ms |
-| `caf` | works | plays, waveform; audio in 74 ms |
-| `au` | works | plays, waveform; audio in 78 ms |
+| `m4a` | works | plays, waveform; audio in 74 ms |
+| `m4b` | works | plays, waveform; audio in 74 ms |
+| `aif` | works | plays, waveform; audio in 74 ms |
+| `aiff` | works | plays, waveform; audio in 72 ms |
+| `caf` | works | plays, waveform; audio in 77 ms |
+| `au` | works | plays, waveform; audio in 81 ms |
 | `mid` | fallback only | hex view: can't play this file: unrecognized file format |
 | `midi` | fallback only | hex view: can't play this file: unrecognized file format |
 
@@ -129,39 +130,39 @@ Every extension from the spec. A row says `works` only if a real sample was open
 
 | ext | status | why |
 | --- | --- | --- |
-| `mkv` | works | plays; first frame in 588 ms |
-| `mk3d` | works | plays; first frame in 503 ms |
-| `webm` | works | plays; first frame in 555 ms |
-| `avi` | works | plays; first frame in 527 ms |
-| `flv` | works | plays; first frame in 529 ms |
-| `f4v` | works | plays; first frame in 561 ms |
-| `wmv` | works | plays; first frame in 544 ms |
-| `asf` | works | plays; first frame in 530 ms |
-| `ogv` | works | plays; first frame in 567 ms |
+| `mkv` | works | plays; first frame in 504 ms |
+| `mk3d` | works | plays; first frame in 512 ms |
+| `webm` | works | plays; first frame in 554 ms |
+| `avi` | works | plays; first frame in 538 ms |
+| `flv` | works | plays; first frame in 528 ms |
+| `f4v` | works | plays; first frame in 545 ms |
+| `wmv` | works | plays; first frame in 539 ms |
+| `asf` | works | plays; first frame in 539 ms |
+| `ogv` | works | plays; first frame in 564 ms |
 | `ogm` | not supported | no sample: the bundled ffmpeg can't write one |
-| `vob` | works | plays; first frame in 557 ms |
-| `mpg` | works | plays; first frame in 535 ms |
-| `mpeg` | works | plays; first frame in 534 ms |
-| `m2v` | works | plays; first frame in 532 ms |
-| `m2ts` | works | plays; first frame in 537 ms |
+| `vob` | works | plays; first frame in 535 ms |
+| `mpg` | works | plays; first frame in 605 ms |
+| `mpeg` | works | plays; first frame in 545 ms |
+| `m2v` | works | plays; first frame in 536 ms |
+| `m2ts` | works | plays; first frame in 544 ms |
 | `mts` | works | plays; first frame in 555 ms |
-| `ts` | works | plays; first frame in 576 ms |
-| `rm` | works | plays; first frame in 538 ms |
-| `rmvb` | works | plays; first frame in 550 ms |
-| `divx` | works | plays; first frame in 553 ms |
-| `mxf` | works | plays; first frame in 532 ms |
-| `nut` | works | plays; first frame in 558 ms |
-| `ivf` | works | plays; first frame in 533 ms |
-| `y4m` | works | plays; first frame in 526 ms |
-| `dv` | works | plays; first frame in 531 ms |
-| `wtv` | works | plays; first frame in 537 ms |
+| `ts` | works | plays; first frame in 538 ms |
+| `rm` | works | plays; first frame in 541 ms |
+| `rmvb` | works | plays; first frame in 537 ms |
+| `divx` | works | plays; first frame in 540 ms |
+| `mxf` | works | plays; first frame in 551 ms |
+| `nut` | works | plays; first frame in 540 ms |
+| `ivf` | works | plays; first frame in 530 ms |
+| `y4m` | works | plays; first frame in 543 ms |
+| `dv` | works | plays; first frame in 549 ms |
+| `wtv` | works | plays; first frame in 615 ms |
 | `nsv` | not supported | no sample: the bundled ffmpeg can't write one |
 | `amv` | not supported | no sample: the bundled ffmpeg can't write one |
-| `mp4` | works | plays; first frame in 529 ms |
-| `m4v` | works | plays; first frame in 548 ms |
-| `mov` | works | plays; first frame in 561 ms |
+| `mp4` | works | plays; first frame in 556 ms |
+| `m4v` | works | plays; first frame in 559 ms |
+| `mov` | works | plays; first frame in 544 ms |
 | `3gp` | works | plays; first frame in 564 ms |
-| `3g2` | works | plays; first frame in 558 ms |
+| `3g2` | works | plays; first frame in 570 ms |
 
 **Subtitles**
 
@@ -178,12 +179,12 @@ Every extension from the spec. A row says `works` only if a real sample was open
 
 | ext | status | why |
 | --- | --- | --- |
-| `html` | works | page view, scripts off; page ready at 851 ms |
-| `htm` | works | page view, scripts off; page ready at 960 ms |
-| `xhtml` | works | page view, scripts off; page ready at 880 ms |
-| `svg` | works | page view, scripts off; page ready at 983 ms |
-| `mhtml` | works | page view, scripts off; page ready at 900 ms |
-| `mht` | works | page view, scripts off; page ready at 889 ms |
+| `html` | works | page view, scripts off; page ready at 978 ms |
+| `htm` | works | page view, scripts off; page ready at 953 ms |
+| `xhtml` | works | page view, scripts off; page ready at 878 ms |
+| `svg` | works | page view, scripts off; page ready at 994 ms |
+| `mhtml` | works | page view, scripts off; page ready at 960 ms |
+| `mht` | works | page view, scripts off; page ready at 897 ms |
 
 **Images**
 
@@ -339,25 +340,25 @@ Every extension from the spec. A row says `works` only if a real sample was open
 
 | ext | status | why |
 | --- | --- | --- |
-| `blend` | not supported | no sample yet; viewer planned for v0.6 |
-| `fbx` | not supported | no sample yet; viewer planned for v0.6 |
-| `gltf` | not supported | no sample yet; viewer planned for v0.6 |
-| `glb` | not supported | no sample yet; viewer planned for v0.6 |
-| `dae` | not supported | no sample yet; viewer planned for v0.6 |
-| `3mf` | not supported | no sample yet; viewer planned for v0.6 |
-| `3ds` | not supported | no sample yet; viewer planned for v0.6 |
-| `x3d` | not supported | no sample yet; viewer planned for v0.6 |
-| `wrl` | not supported | no sample yet; viewer planned for v0.6 |
-| `bvh` | not supported | no sample yet; viewer planned for v0.6 |
-| `abc` | not supported | no sample yet; viewer planned for v0.6 |
-| `usd` | not supported | no sample yet; viewer planned for v0.6 |
-| `usda` | not supported | no sample yet; viewer planned for v0.6 |
-| `usdc` | not supported | no sample yet; viewer planned for v0.6 |
-| `ply` | not supported | no sample yet; viewer planned for v0.6 |
-| `off` | not supported | no sample yet; viewer planned for v0.6 |
-| `obj` | not supported | no sample yet; viewer planned for v0.6 |
-| `stl` | not supported | no sample yet; viewer planned for v0.6 |
-| `usdz` | not supported | no sample yet; viewer planned for v0.6 |
+| `blend` | not supported | no sample here (making one needs the app that writes it) |
+| `fbx` | not supported | no sample here (making one needs the app that writes it) |
+| `gltf` | works | 3d view (4 triangles gltf) |
+| `glb` | not supported | no sample here (making one needs the app that writes it) |
+| `dae` | not supported | no sample here (making one needs the app that writes it) |
+| `3mf` | works | 3d view (4 triangles 3mf) |
+| `3ds` | not supported | no sample here (making one needs the app that writes it) |
+| `x3d` | not supported | no sample here (making one needs the app that writes it) |
+| `wrl` | not supported | no sample here (making one needs the app that writes it) |
+| `bvh` | not supported | no sample here (making one needs the app that writes it) |
+| `abc` | not supported | no sample here (making one needs the app that writes it) |
+| `usd` | not supported | no sample here (making one needs the app that writes it) |
+| `usda` | not supported | no sample here (making one needs the app that writes it) |
+| `usdc` | not supported | no sample here (making one needs the app that writes it) |
+| `ply` | works | 3d view (4 triangles ply) |
+| `off` | works | 3d view (4 triangles off) |
+| `obj` | works | 3d view (4 triangles obj) |
+| `stl` | works | 3d view (4 triangles stl) |
+| `usdz` | not supported | no sample here (making one needs the app that writes it) |
 
 **2D art and renders**
 
