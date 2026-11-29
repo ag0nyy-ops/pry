@@ -30,6 +30,37 @@ pub const ORIGIN: &str = "http://pry.localhost";
 pub const CSP: &str = "default-src 'none'; script-src 'none'; img-src 'self' data:; media-src 'self' data:; \
     style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src 'self'; form-action 'none'; base-uri 'none'";
 
+/// Lottie: scripts only from pry's origin (the pinned player and pry's starter),
+/// the animation fetched as JSON data, images only as data: URIs.
+pub const LOTTIE_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+
+const LOTTIE_PAGE: &str = "<!doctype html><meta charset=utf-8><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#a{width:100%;height:100%}</style><div id=a></div><script src=/__pry/lottie.js></script><script src=/__pry/start.js></script>";
+
+const LOTTIE_START: &str = "fetch('/__pry/anim.json').then(r=>r.json()).then(d=>lottie.loadAnimation({container:document.getElementById('a'),renderer:'svg',loop:true,autoplay:true,animationData:d}));";
+
+/// Lottie JSON from a `.json` or `.lottie` (dotLottie zip) file, if that's
+/// what it is: the keys every Lottie file has, at the top.
+pub fn lottie_json(path: &Path, head: &[u8], ext: &str) -> Option<Vec<u8>> {
+    let ext = ext.to_ascii_lowercase();
+    let looks = |b: &[u8]| {
+        let s = String::from_utf8_lossy(&b[..b.len().min(4096)]);
+        s.trim_start().starts_with('{') && ["\"layers\"", "\"fr\"", "\"ip\"", "\"op\""].iter().all(|k| s.contains(k)) || (s.contains("\"v\"") && s.contains("\"layers\"") && s.contains("\"fr\""))
+    };
+    if ext == "json" && looks(head) {
+        let md = std::fs::metadata(path).ok()?;
+        return (md.len() <= 64 << 20).then(|| std::fs::read(path).ok()).flatten();
+    }
+    if ext == "lottie" {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+        let name = (0..z.len()).filter_map(|i| z.by_index_raw(i).ok().and_then(|f| f.name().ok().map(|n| n.into_owned()))).find(|n| n.starts_with("animations/") && n.ends_with(".json"))?;
+        let mut f = z.by_name(&name).ok()?;
+        let mut v = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, 64 << 20), &mut v).ok()?;
+        return looks(&v).then_some(v);
+    }
+    None
+}
+
 /// Path of the page that wraps an SVG, so it gets a checkerboard behind it
 /// and is drawn as an image (an `<img>` SVG never runs scripts or loads
 /// anything, whatever the CSP says).
@@ -173,6 +204,9 @@ pub enum Site {
     /// A document converted by pry (v0.5): `/` is the HTML; any other path
     /// is read from inside `zip` (pictures, epub chapters and styles).
     Generated { html: String, zip: Option<PathBuf> },
+    /// A Lottie animation (v0.6): pry's wrapper page, the pinned lottie-web
+    /// `light` player (no expressions, no eval) and the animation as data.
+    Lottie { json: Vec<u8>, player: PathBuf },
 }
 
 impl Site {
@@ -192,8 +226,21 @@ impl Site {
             Site::Folder { svg: true, .. } => format!("{ORIGIN}{SVG_WRAPPER}"),
             Site::Folder { page, .. } => format!("{ORIGIN}/{}", percent_encode_segment(page)),
             Site::Archive(m) => format!("{ORIGIN}{}", m.main_path()),
-            Site::Generated { .. } => format!("{ORIGIN}/"),
+            Site::Generated { .. } | Site::Lottie { .. } => format!("{ORIGIN}/"),
         }
+    }
+
+    /// The Content-Security-Policy for this site. Only the Lottie wrapper runs
+    /// a script, and only pry's own two files from pry's own origin.
+    pub fn csp(&self) -> &'static str {
+        match self {
+            Site::Lottie { .. } => LOTTIE_CSP,
+            _ => CSP,
+        }
+    }
+
+    pub fn allows_scripts(&self) -> bool {
+        matches!(self, Site::Lottie { .. })
     }
 
     /// Answers one request. `path_and_query` is still percent-encoded.
@@ -214,6 +261,16 @@ impl Site {
                 }
             }
             Site::Archive(m) => m.reply(path_and_query),
+            Site::Lottie { json, player } => match path_and_query.split(['?', '#']).next().unwrap_or("") {
+                "/" => Reply::ok("text/html; charset=utf-8", LOTTIE_PAGE.as_bytes().to_vec()),
+                "/__pry/lottie.js" => match std::fs::read(player) {
+                    Ok(js) => Reply::ok("text/javascript", js),
+                    Err(_) => Reply::not_found(),
+                },
+                "/__pry/start.js" => Reply::ok("text/javascript", LOTTIE_START.as_bytes().to_vec()),
+                "/__pry/anim.json" => Reply::ok("application/json", json.clone()),
+                _ => Reply::not_found(),
+            },
             Site::Generated { html, zip } => {
                 let path = path_and_query.split(['?', '#']).next().unwrap_or("");
                 if path == "/" || path.is_empty() {
@@ -617,12 +674,14 @@ impl View {
     /// a page is really being opened.
     pub fn new(parent: isize, site: Site, on_event: impl Fn(Event) + Clone + 'static) -> Result<View, String> {
         use wry::WebViewBuilderExtWindows;
+        let scripts = site.allows_scripts();
+        let csp = site.csp();
         let site = Arc::new(site);
         let url = site.start_url();
         let data = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("pry").join("webview2"));
         let mut context = wry::WebContext::new(data);
         let (nav, newwin, load, dropped) = (on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone());
-        let webview = wry::WebViewBuilder::new_with_web_context(&mut context)
+        let builder = wry::WebViewBuilder::new_with_web_context(&mut context)
             .with_asynchronous_custom_protocol("pry".into(), move |_id, req, responder| {
                 let site = site.clone();
                 let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
@@ -632,7 +691,7 @@ impl View {
                     let resp = wry::http::Response::builder()
                         .status(r.status)
                         .header("Content-Type", r.content_type)
-                        .header("Content-Security-Policy", CSP)
+                        .header("Content-Security-Policy", csp)
                         .header("X-Content-Type-Options", "nosniff")
                         .header("Cache-Control", "no-store")
                         .body(Cow::Owned(r.body))
@@ -641,7 +700,6 @@ impl View {
                 });
             })
             .with_url(url)
-            .with_javascript_disabled()
             .with_devtools(false)
             .with_hotkeys_zoom(false)
             .with_autoplay(false)
@@ -674,7 +732,11 @@ impl View {
                 // Always handled here, so WebView2 never navigates to a file.
                 true
             })
-            .with_browser_accelerator_keys(true)
+            .with_browser_accelerator_keys(true);
+        // JavaScript stays off for every page and document. Only the Lottie
+        // wrapper runs script: pry's pinned player and starter, under LOTTIE_CSP.
+        let builder = if scripts { builder } else { builder.with_javascript_disabled() };
+        let webview = builder
             .build_as_child(&Parent(parent))
             .map_err(|e| e.to_string())?;
         hook_shortcuts(&webview, on_event);
@@ -783,6 +845,28 @@ mod tests {
         assert_eq!(site.start_url(), "http://pry.localhost/__pry/svg");
         let w = site.reply("/__pry/svg");
         assert!(String::from_utf8(w.body).unwrap().contains("<img src=\"/logo.svg\""));
+    }
+
+    #[test]
+    fn only_lottie_runs_script() {
+        let page = Site::Generated { html: String::new(), zip: None };
+        assert!(!page.allows_scripts());
+        assert_eq!(page.csp(), CSP);
+        let l = Site::Lottie { json: b"{}".to_vec(), player: PathBuf::from("x.js") };
+        assert!(l.allows_scripts());
+        assert!(LOTTIE_CSP.contains("script-src 'self'") && !LOTTIE_CSP.contains("unsafe-eval") && !LOTTIE_CSP.contains("http"));
+        assert_eq!(l.reply("/__pry/anim.json").body, b"{}");
+        assert_eq!(l.reply("/other").status, 404);
+    }
+
+    #[test]
+    fn lottie_is_recognised() {
+        let head = br#"{"v":"5.7.4","fr":30,"ip":0,"op":60,"w":100,"h":100,"layers":[]}"#;
+        let d = std::env::temp_dir().join(format!("pry-lottie-{}.json", std::process::id()));
+        std::fs::write(&d, head).unwrap();
+        assert!(lottie_json(&d, head, "json").is_some());
+        assert!(lottie_json(&d, b"{\"name\":1}", "json").is_none());
+        std::fs::remove_file(&d).unwrap();
     }
 
     #[test]
