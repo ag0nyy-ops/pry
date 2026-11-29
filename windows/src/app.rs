@@ -12,6 +12,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::actions::{self, Set, Settings};
 use crate::archive;
+use crate::art;
 use crate::convert;
 use crate::detect::{self, Kind};
 use crate::documents;
@@ -574,6 +575,19 @@ impl App {
                     let msg = match system::find_tool("lottie_light.min.js") {
                         Some(player) => Msg::Page { id, path, site: html::Site::Lottie { json, player }, doc: Some("lottie") },
                         None => Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: Some("Lottie animation, shown as text: lottie_light.min.js isn't next to pry.exe.".into()) },
+                    };
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                    return;
+                }
+                // 2D art (v0.6), ahead of archives and images: several art
+                // formats are zips or gzip underneath.
+                if let Some(res) = art::open(&path, found.name, &ext, &head) {
+                    let msg = match res {
+                        Ok(art::Art::Still(decoded, format)) => Msg::Picture { id, decoded, format },
+                        Ok(art::Art::Anim(frames, format)) => Msg::Animation { id, frames, format },
+                        Ok(art::Art::Svg(svg)) => Msg::Page { id, path, site: html::Site::Generated { html: html::svg_page(&svg), zip: None }, doc: Some("svgz") },
+                        Err(e) => Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner: Some(format!("{ext}, shown as hex: {e}.")) },
                     };
                     let _ = tx.send(msg);
                     ctx.request_repaint();
