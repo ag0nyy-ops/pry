@@ -14,12 +14,16 @@ pry.exe --bench file    print timings as JSON, then exit
 
 Drag a file onto the window to open it. Right-click anywhere (or press F10) for the menu.
 
+The top bar has quick actions that follow what's open: loop and speed for audio and video, zoom for text, and bytes per row plus zoom for hex. They apply instantly and carry over to the next file until pry closes. Spec: [docs/quick-actions.md](../docs/quick-actions.md).
+
 | Key | Does |
 | --- | --- |
 | Space | play / pause |
 | Left / Right | seek 5 s |
 | Up / Down | volume |
 | Ctrl+L | loop |
+| `[` / `]`, Backspace | slower / faster (0.5x to 2x), back to 1x |
+| Ctrl+= / Ctrl+-, Ctrl+0 | zoom text and hex, back to 100% |
 | Ctrl+Right / Ctrl+Left | next / previous file in the folder |
 | Ctrl+H | switch between text and hex view |
 | Ctrl+E or `convert` | converter (arrives in v0.3) |

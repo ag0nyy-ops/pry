@@ -3,6 +3,7 @@
 // chunks_exact reads clearer than as_chunks for byte pairs.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
+mod actions;
 mod app;
 mod detect;
 mod mpv;
