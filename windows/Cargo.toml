@@ -23,6 +23,15 @@ webview2-com = "0.39"
 # own codecs, plus HEIC/AVIF/WebP/RAW when those are installed); the image
 # crate covers what WIC lacks and encodes png/jpg for the converter.
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+# Archives (v0.4): zip, 7z and the tar family in-process, all pure Rust.
+# rar, cab, iso and friends go through Windows' own bsdtar (System32\tar.exe).
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto", "bzip2", "lzma"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "aes256", "util"] }
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+ruzstd = "0.9"
+lzma-rust2 = "0.26"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "gif", "bmp", "tga", "hdr", "exr", "qoi", "pnm", "dds", "webp"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
