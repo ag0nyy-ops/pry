@@ -8,6 +8,7 @@ mod app;
 mod archive;
 mod convert;
 mod detect;
+mod documents;
 mod html;
 mod mpv;
 mod picture;

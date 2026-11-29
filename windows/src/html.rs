@@ -170,6 +170,9 @@ pub enum Site {
     Folder { root: PathBuf, page: String, svg: bool },
     /// An MHTML archive: everything comes out of the one file.
     Archive(Arc<Mhtml>),
+    /// A document converted by pry (v0.5): `/` is the HTML; any other path
+    /// is read from inside `zip` (pictures, epub chapters and styles).
+    Generated { html: String, zip: Option<PathBuf> },
 }
 
 impl Site {
@@ -189,6 +192,7 @@ impl Site {
             Site::Folder { svg: true, .. } => format!("{ORIGIN}{SVG_WRAPPER}"),
             Site::Folder { page, .. } => format!("{ORIGIN}/{}", percent_encode_segment(page)),
             Site::Archive(m) => format!("{ORIGIN}{}", m.main_path()),
+            Site::Generated { .. } => format!("{ORIGIN}/"),
         }
     }
 
@@ -210,6 +214,25 @@ impl Site {
                 }
             }
             Site::Archive(m) => m.reply(path_and_query),
+            Site::Generated { html, zip } => {
+                let path = path_and_query.split(['?', '#']).next().unwrap_or("");
+                if path == "/" || path.is_empty() {
+                    return Reply::ok("text/html; charset=utf-8", html.clone().into_bytes());
+                }
+                let name = percent_decode(path.trim_start_matches('/'));
+                let Some(zip) = zip else { return Reply::not_found() };
+                let read = || -> Option<Vec<u8>> {
+                    let mut z = zip::ZipArchive::new(std::fs::File::open(zip).ok()?).ok()?;
+                    let mut f = z.by_name(&name).ok()?;
+                    let mut v = Vec::new();
+                    std::io::Read::read_to_end(&mut f, &mut v).ok()?;
+                    Some(v)
+                };
+                match read() {
+                    Some(v) => Reply::ok(content_type(&name), v),
+                    None => Reply::not_found(),
+                }
+            }
         }
     }
 }
