@@ -87,6 +87,9 @@ pub const OPEN_WITH: &[&str] = &[
     // Images (v0.4). heic, avif, jxl and raw need their Windows codecs.
     "png", "apng", "jpg", "jpeg", "jfif", "gif", "bmp", "dib", "tif", "tiff", "webp", "ico", "avif", "heic", "heif", "jxl",
     "tga", "hdr", "exr", "qoi", "pbm", "pgm", "ppm", "pnm", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+    // Archives (v0.4) and documents (v0.5).
+    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "cab", "iso", "cbz", "cbr", "cb7",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "epub",
 ];
 
 const APP_KEY: &str = r"Software\Classes\Applications\pry.exe";
@@ -166,8 +169,8 @@ mod tests {
 
     #[test]
     fn images_are_offered_in_open_with() {
-        // Regression: v0.4's viewer shipped without registering any image type.
-        for ext in ["png", "jpg", "jpeg", "gif", "webp", "heic", "avif", "bmp", "tiff"] {
+        // Regression: each new viewer must also be offered in Open with; the image viewer first shipped without it.
+        for ext in ["png", "jpg", "jpeg", "gif", "webp", "heic", "avif", "bmp", "tiff", "zip", "7z", "rar", "tar", "gz", "pdf", "docx", "xlsx", "pptx", "odt", "epub", "rtf", "doc"] {
             assert!(OPEN_WITH.contains(&ext), "{ext} missing from Open with");
         }
     }
