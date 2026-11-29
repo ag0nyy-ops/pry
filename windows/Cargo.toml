@@ -31,6 +31,10 @@ cfb = "0.16"
 # 2D art (v0.6): psd composites and aseprite frames.
 psd = "0.3"
 asefile = "0.3"
+# 3D (v0.6): gltf/glb, obj and stl readers; ply, off and 3mf are read by pry.
+gltf = "1.4"
+tobj = "4"
+stl_io = "0.11"
 # Archives (v0.4): zip, 7z and the tar family in-process, all pure Rust.
 # rar, cab, iso and friends go through Windows' own bsdtar (System32\tar.exe).
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto", "bzip2", "lzma"] }
