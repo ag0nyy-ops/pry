@@ -23,6 +23,8 @@ pub enum Set {
     Image,
     /// An archive (v0.4): extract, and a password field when it's encrypted.
     Archive,
+    /// `Compress with pry` (v0.4): format, password for 7z, compress.
+    Compress,
 }
 
 /// Playback speeds, 0.5x to 2x in quarter steps. mpv's `speed` property.

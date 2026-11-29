@@ -114,9 +114,22 @@ pub fn register() -> std::io::Result<()> {
         let (k, _) = hkcu.create_subkey(format!(r"Software\Classes\.{ext}\OpenWithProgids"))?;
         k.set_value("pry.file", &"")?;
     }
+    // "Compress with pry" on files and folders (v0.4). Explorer runs it once
+    // per selected item; the resident pry gathers them into one archive.
+    for class in COMPRESS_CLASSES {
+        let (verb, _) = hkcu.create_subkey(format!(r"Software\Classes\{class}\shell\{COMPRESS_VERB}"))?;
+        verb.set_value("MUIVerb", &"Compress with pry")?;
+        verb.set_value("Icon", &format!("\"{}\",0", exe.display()))?;
+        let (c, _) = verb.create_subkey("command")?;
+        c.set_value("", &format!("\"{}\" --compress \"%1\"", exe.display()))?;
+    }
     notify_shell();
     Ok(())
 }
+
+const COMPRESS_VERB: &str = "pry.compress";
+/// Every file, and folders. HKCU only.
+const COMPRESS_CLASSES: &[&str] = &["*", "Directory"];
 
 pub fn unregister() -> std::io::Result<()> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
@@ -124,6 +137,9 @@ pub fn unregister() -> std::io::Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(APP_KEY);
     let _ = hkcu.delete_subkey_all(r"Software\Classes\pry.file");
+    for class in COMPRESS_CLASSES {
+        let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{class}\shell\{COMPRESS_VERB}"));
+    }
     // Resident-mode settings and the sign-in entry, if pry made one.
     crate::resident::forget();
     for ext in OPEN_WITH {

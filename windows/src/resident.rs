@@ -95,20 +95,24 @@ pub struct Request {
     /// `pry --quit`: the resident pry should exit (used when reinstalling,
     /// so the new build takes over).
     pub quit: bool,
+    /// `Compress with pry`: add path to a compress session instead of
+    /// opening it.
+    pub compress: bool,
 }
 
 /// One line: `open<TAB>bench_filetime<TAB>path<LF>`. Windows paths can't hold
 /// tabs or newlines, so no escaping is needed.
 pub fn encode(r: &Request) -> String {
     let path = r.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("{}\t{}\t{}\n", if r.quit { "quit" } else { "open" }, r.bench_since.unwrap_or(0), path)
+    format!("{}\t{}\t{}\n", if r.quit { "quit" } else if r.compress { "compress" } else { "open" }, r.bench_since.unwrap_or(0), path)
 }
 
 pub fn decode(line: &str) -> Option<Request> {
     let mut f = line.trim_end_matches(['\r', '\n']).splitn(3, '\t');
-    let quit = match f.next()? {
-        "open" => false,
-        "quit" => true,
+    let (quit, compress) = match f.next()? {
+        "open" => (false, false),
+        "quit" => (true, false),
+        "compress" => (false, true),
         _ => return None,
     };
     let ft: u64 = f.next()?.parse().ok()?;
@@ -116,7 +120,7 @@ pub fn decode(line: &str) -> Option<Request> {
     if path.contains(['\t', '\n', '\0']) {
         return None;
     }
-    Some(Request { path: (!path.is_empty()).then(|| PathBuf::from(path)), bench_since: (ft != 0).then_some(ft), quit })
+    Some(Request { path: (!path.is_empty()).then(|| PathBuf::from(path)), bench_since: (ft != 0).then_some(ft), quit, compress })
 }
 
 // ---------------------------------------------------------------------------
@@ -637,11 +641,11 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
-        let r = Request { path: Some(PathBuf::from(r"C:\Music\a song (1).ogg")), bench_since: Some(133_000_000_000_000_000), quit: false };
+        let r = Request { path: Some(PathBuf::from(r"C:\Music\a song (1).ogg")), bench_since: Some(133_000_000_000_000_000), quit: false, compress: false };
         let line = encode(&r);
         assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
         assert_eq!(decode(&line), Some(r));
-        let empty = Request { path: None, bench_since: None, quit: false };
+        let empty = Request { path: None, bench_since: None, quit: false, compress: false };
         assert_eq!(encode(&empty), "open\t0\t\n");
         assert_eq!(decode("open\t0\t\r\n"), Some(empty));
     }
@@ -649,7 +653,9 @@ mod tests {
     #[test]
     fn bad_requests_are_dropped() {
         assert_eq!(decode("stop\t0\tC:\\x"), None);
-        let q = Request { path: None, bench_since: None, quit: true };
+        let c = Request { path: Some(PathBuf::from(r"C:\a\folder")), bench_since: None, quit: false, compress: true };
+        assert_eq!(decode(&encode(&c)), Some(c));
+        let q = Request { path: None, bench_since: None, quit: true, compress: false };
         assert_eq!(decode(&encode(&q)), Some(q));
         assert_eq!(decode("open\tnope\tC:\\x"), None);
         assert_eq!(decode("open"), None);
