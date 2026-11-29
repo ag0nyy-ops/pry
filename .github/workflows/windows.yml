@@ -56,6 +56,16 @@ jobs:
       # Hosted runners have no GPU and only OpenGL 1.1. Mesa's software
       # OpenGL (llvmpipe), dropped next to pry.exe, lets the window open.
       # It is only used here, never shipped.
+      # Release gate in warn mode: the dev binaries (GPL libmpv, ffmpeg with
+      # OpenH264) show up as warnings here; a release runs it without -WarnOnly.
+      - name: License check (warn only)
+        run: ./scripts/check-licenses.ps1 -WarnOnly
+
+      # Licence texts of every crate in pry.exe; fails on a crate with a
+      # licence outside the permissive list in THIRD_PARTY_NOTICES.md.
+      - name: Crate licence texts
+        run: python scripts/third-party-licenses.py vendor/THIRD-PARTY-LICENSES.txt
+
       - name: Software OpenGL for the runner
         env:
           GH_TOKEN: ${{ github.token }}
@@ -108,3 +118,4 @@ jobs:
           path: |
             windows/bench.json
             windows/samples/formats.json
+            windows/vendor/THIRD-PARTY-LICENSES.txt

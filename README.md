@@ -12,3 +12,5 @@ A fast file opener and converter for the files your computer's built-in apps can
 The code is under the [MIT License](LICENSE): copy it, change it, ship it.
 
 The name "pry" and the pry icon are **not** covered by that license. Forks must not use the name "pry" or its icon. See [TRADEMARK.md](TRADEMARK.md).
+
+Third-party software pry uses, its licenses, and what still blocks a release: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
