@@ -66,6 +66,10 @@ Follow [docs/archives.md](../docs/archives.md). macOS ships bsdtar (`/usr/bin/bs
 
 Compressing (same doc, "Compressing"): use a Finder Quick Action or Services entry for "Compress with pry", gather several items into one archive the same way, and write the same formats. Never rar.
 
+### Documents (v0.5)
+
+Follow [docs/documents.md](../docs/documents.md): PDFKit for pdf, and the same office/rtf/epub → HTML conversions shown in the locked-down WKWebView.
+
 ### Roadmap (same as Windows)
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:

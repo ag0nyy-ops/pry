@@ -157,6 +157,34 @@ $text = [ordered]@{
 foreach ($ext in $text.Keys) {
     Set-Content (Join-Path $out "sample.$ext") $text[$ext] -Encoding utf8
 }
+# Documents (v0.5): tiny hand-made files, no Office needed. doc, xls and ppt
+# need Office to write, so they have no sample here.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+function New-ZipSample($path, [hashtable]$parts, [string[]]$order) {
+    if (Test-Path $path) { Remove-Item $path }
+    $z = [System.IO.Compression.ZipFile]::Open($path, "Create")
+    foreach ($name in $order) {
+        $e = $z.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal)
+        $w = New-Object System.IO.StreamWriter($e.Open(), (New-Object System.Text.UTF8Encoding $false)); $w.Write($parts[$name]); $w.Dispose()
+    }
+    $z.Dispose()
+}
+$pdfObjs = @("<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 150] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>", "<< /Length 38 >>`nstream`nBT /F1 18 Tf 20 70 Td (sample pdf) Tj ET`nendstream", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+$pdf = "%PDF-1.4`n"; $offs = @(); for ($i = 0; $i -lt $pdfObjs.Count; $i++) { $offs += $pdf.Length; $pdf += "$($i + 1) 0 obj`n$($pdfObjs[$i])`nendobj`n" }
+$x = $pdf.Length; $pdf += "xref`n0 $($pdfObjs.Count + 1)`n0000000000 65535 f `n"; foreach ($o in $offs) { $pdf += ("{0:D10} 00000 n `n" -f $o) }; $pdf += "trailer`n<< /Size $($pdfObjs.Count + 1) /Root 1 0 R >>`nstartxref`n$x`n%%EOF`n"
+[IO.File]::WriteAllText((Join-Path $out "sample.pdf"), $pdf)
+[IO.File]::WriteAllText((Join-Path $out "sample.rtf"), '{\rtf1\ansi Sample \b rtf\b0.\par}')
+New-ZipSample (Join-Path $out "sample.docx") @{ "word/document.xml" = '<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>sample docx</w:t></w:r></w:p></w:body></w:document>' } @("word/document.xml")
+$ct = '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
+New-ZipSample (Join-Path $out "sample.xlsx") @{ "[Content_Types].xml" = $ct; "_rels/.rels" = '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'; "xl/workbook.xml" = '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'; "xl/_rels/workbook.xml.rels" = '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'; "xl/worksheets/sheet1.xml" = '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>sample xlsx</t></is></c></row></sheetData></worksheet>' } @("[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml")
+New-ZipSample (Join-Path $out "sample.pptx") @{ "ppt/presentation.xml" = '<p:presentation xmlns:p="p"/>'; "ppt/slides/slide1.xml" = '<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>sample pptx</a:t></a:r></a:p></p:sld>' } @("ppt/presentation.xml", "ppt/slides/slide1.xml")
+foreach ($kind in @(@("odt", "text", '<office:text><text:p>sample odt</text:p></office:text>'), @("odp", "presentation", '<office:presentation><draw:page><draw:frame><draw:text-box><text:p>sample odp</text:p></draw:text-box></draw:frame></draw:page></office:presentation>'))) {
+    New-ZipSample (Join-Path $out "sample.$($kind[0])") @{ "mimetype" = "application/vnd.oasis.opendocument.$($kind[1])"; "content.xml" = "<office:document-content xmlns:office=`"o`" xmlns:text=`"t`" xmlns:draw=`"d`"><office:body>$($kind[2])</office:body></office:document-content>" } @("mimetype", "content.xml")
+}
+$odsContent = '<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2"><office:body><office:spreadsheet><table:table table:name="Sheet1"><table:table-row><table:table-cell office:value-type="string"><text:p>sample ods</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>'
+New-ZipSample (Join-Path $out "sample.ods") @{ "mimetype" = "application/vnd.oasis.opendocument.spreadsheet"; "content.xml" = $odsContent; "META-INF/manifest.xml" = '<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>' } @("mimetype", "content.xml", "META-INF/manifest.xml")
+New-ZipSample (Join-Path $out "sample.epub") @{ "mimetype" = "application/epub+zip"; "META-INF/container.xml" = '<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>'; "OEBPS/content.opf" = '<package><metadata><dc:title xmlns:dc="dc">Sample</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml"/></manifest><spine><itemref idref="c1"/></spine></package>'; "OEBPS/ch1.xhtml" = '<html><body><p>sample epub</p></body></html>' } @("mimetype", "META-INF/container.xml", "OEBPS/content.opf", "OEBPS/ch1.xhtml")
+
 # MHTML: a page and its stylesheet in one file, as browsers save them.
 $mht = "MIME-Version: 1.0`r`nContent-Type: multipart/related; boundary=""b""`r`n`r`n--b`r`nContent-Type: text/html`r`nContent-Location: https://example.com/`r`n`r`n<link rel=stylesheet href=""https://example.com/s.css""><p>hi</p>`r`n--b`r`nContent-Type: text/css`r`nContent-Location: https://example.com/s.css`r`n`r`np{font-weight:700}`r`n--b--`r`n"
 foreach ($ext in "mht", "mhtml") { [IO.File]::WriteAllText((Join-Path $out "sample.$ext"), $mht) }
