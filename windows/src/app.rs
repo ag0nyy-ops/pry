@@ -306,6 +306,12 @@ impl App {
     fn start_resident(&mut self, ctx: &egui::Context, server: resident::Server) {
         let (tx, c, hwnd) = (self.tx.clone(), ctx.clone(), self.hwnd);
         let listening = server.listen(move |req, reply| {
+            if req.quit {
+                reply.send("ok");
+                let _ = tx.send(Msg::Tray(resident::TrayCmd::Quit));
+                c.request_repaint();
+                return;
+            }
             let received = Instant::now();
             // A hidden eframe window runs no frames, so show it from here.
             win::show_window(hwnd);

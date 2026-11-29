@@ -28,6 +28,7 @@ const USAGE: &str = "pry [file]
   --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav|png|jpg|webp>
                    convert next to the source (never overwrites), print progress, then exit
   --tray           start hidden in the tray (resident mode, used at sign-in)
+  --quit           ask the resident pry to quit (before reinstalling)
   --bench-warm [file]
                    time a hand-off to the resident pry, print JSON, then exit";
 
@@ -166,6 +167,15 @@ fn main() {
             Some("--bench") => args.bench = true,
             Some("--bench-warm") => bench_warm = true,
             Some("--tray") => args.tray = true,
+            Some("--quit") => {
+                attach_console();
+                let req = resident::Request { path: None, bench_since: None, quit: true };
+                match resident::hand_off(&req, 1000) {
+                    resident::HandOff::Done(_) => println!("the resident pry is quitting"),
+                    resident::HandOff::NoServer => println!("no resident pry is running"),
+                }
+                return;
+            }
             Some("--register") | Some("--unregister") => {
                 attach_console();
                 let res = if a == "--register" { system::register() } else { system::unregister() };
@@ -195,6 +205,7 @@ fn main() {
     let request = |since: Option<u64>| resident::Request {
         path: args.file.as_ref().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())),
         bench_since: since,
+        quit: false,
     };
     if bench_warm {
         attach_console();
