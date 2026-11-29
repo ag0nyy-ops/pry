@@ -21,6 +21,7 @@ The top bar holds `convert` and, after a thin divider, a few controls that chang
 | Hex | binary and unknown files, and anything in hex view | bytes per row, zoom |
 | Page (v0.2) | html, htm, xhtml, svg, mht, mhtml | zoom, `source` |
 | Page source | a page shown as text with `source` | zoom, `page` |
+| Archive (v0.4) | zip, 7z, tar.*, rar, cab, iso… | `extract all`, password (only when encrypted) |
 | Image (v0.4) | png, jpeg, gif, webp, avif, heic, raw, tga, exr… | zoom (`fit` or steps), backdrop (checker / black / white) |
 
 Images, archives and documents open in hex until their viewers ship (v0.4 and later). Each viewer adds its own row to this table when it lands, and stays within two actions.
