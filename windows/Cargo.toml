@@ -22,7 +22,12 @@ webview2-com = "0.39"
 # The image viewer (v0.4). Windows Imaging Component decodes first (the OS's
 # own codecs, plus HEIC/AVIF/WebP/RAW when those are installed); the image
 # crate covers what WIC lacks and encodes png/jpg for the converter.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Foundation", "Data_Pdf", "Storage", "Storage_Streams"] }
+# Documents (v0.5): pdf through Windows.Data.Pdf (pages drawn as images, no
+# scripts); office and ebook files turned into plain HTML by pry.
+quick-xml = "0.42"
+calamine = "0.38"
+cfb = "0.16"
 # Archives (v0.4): zip, 7z and the tar family in-process, all pure Rust.
 # rar, cab, iso and friends go through Windows' own bsdtar (System32\tar.exe).
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto", "bzip2", "lzma"] }

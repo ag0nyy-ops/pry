@@ -14,6 +14,7 @@ use crate::actions::{self, Set, Settings};
 use crate::archive;
 use crate::convert;
 use crate::detect::{self, Kind};
+use crate::documents;
 use crate::html;
 use crate::picture;
 use crate::resident;
@@ -34,7 +35,9 @@ enum Msg {
     NoPrestart,
     Neighbour(Option<PathBuf>),
     /// A page for the HTML viewer. MHTML arrives already parsed.
-    Page { id: u64, path: PathBuf, mhtml: Option<Arc<html::Mhtml>> },
+    Page { id: u64, path: PathBuf, site: html::Site, doc: Option<&'static str> },
+    /// A pdf, loaded by its worker (v0.5).
+    Pdf { id: u64, pdf: documents::pdf::Pdf },
     /// Something the page's webview reported, tagged with its open id.
     Html(u64, html::Event),
     /// Another launch handed this resident pry a file. The window is
@@ -58,6 +61,7 @@ enum Content {
     Page(html::View),
     Image(picture::View),
     Archive(archive::View),
+    Pdf(documents::PdfView),
     /// "Compress with pry": the items, the chosen format, when the last
     /// item arrived (items that arrive together join one session).
     Compress { sources: Vec<PathBuf>, out: archive::Out, last: Instant },
@@ -107,7 +111,9 @@ pub struct App {
     page_loaded: bool,
     /// A page waiting for the window to be visible before WebView2 starts:
     /// starting it earlier blocks the first frames and delays the window.
-    pending_page: Option<(PathBuf, Option<Arc<html::Mhtml>>)>,
+    pending_page: Option<(PathBuf, html::Site)>,
+    /// The page is a converted document (v0.5), not a web page: no `source`.
+    page_doc: Option<&'static str>,
     /// A short note at the right of the bar, e.g. a link that wasn't followed.
     notice: Option<(String, Instant)>,
     bench: Option<Bench>,
@@ -268,6 +274,7 @@ impl App {
             opened_as_page: false,
             page_loaded: false,
             pending_page: None,
+            page_doc: None,
             notice: None,
             bench: args.bench.then(|| Bench {
                 started,
@@ -528,6 +535,7 @@ impl App {
         self.opened_as_page = false;
         self.page_loaded = false;
         self.pending_page = None;
+        self.page_doc = None;
         self.notice = None;
         self.return_to = None;
         self.archive_needs_password = false;
@@ -559,6 +567,27 @@ impl App {
                 }
                 let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
                 let found = detect::detect(&head, &ext);
+                // Documents first: a docx is a zip and an rtf is text underneath.
+                if let Some(doc) = documents::Doc::from(found.name, &ext, &head, &path) {
+                    let msg = if doc == documents::Doc::Pdf {
+                        let c = ctx.clone();
+                        match documents::pdf::Pdf::open(&path, None, move || c.request_repaint()) {
+                            Ok(pdf) => Msg::Pdf { id, pdf },
+                            Err(e) => Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner: Some(format!("pdf, shown as hex: Windows couldn't open it ({e}).")) },
+                        }
+                    } else {
+                        match documents::generate(doc, &path) {
+                            Ok(g) => Msg::Page { id, site: html::Site::Generated { html: g.html, zip: g.zip }, path, doc: Some(doc.label()) },
+                            Err(e) => {
+                                let mode = if doc == documents::Doc::Rtf { Mode::Text } else { Mode::Hex };
+                                Msg::View { id, src: Source::open(&path), mode, banner: Some(format!("{}: pry couldn't read it ({e}).", doc.label())) }
+                            }
+                        }
+                    };
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                    return;
+                }
                 match found.kind {
                     Kind::Media { .. } => {
                         let _ = tx.send(Msg::Detected { path, id });
@@ -569,7 +598,8 @@ impl App {
                         if html::is_mhtml(&head) {
                             match std::fs::read(&path).ok().and_then(|b| html::Mhtml::parse(&b)) {
                                 Some(m) => {
-                                    let _ = tx.send(Msg::Page { id, path, mhtml: Some(Arc::new(m)) });
+                                    let site = html::Site::for_file(&path, Some(Arc::new(m)));
+                                    let _ = tx.send(Msg::Page { id, path, site, doc: None });
                                 }
                                 None => {
                                     let banner = Some("This MHTML archive couldn't be read, so it's shown as text.".to_string());
@@ -577,7 +607,8 @@ impl App {
                                 }
                             }
                         } else {
-                            let _ = tx.send(Msg::Page { id, path, mhtml: None });
+                            let site = html::Site::for_file(&path, None);
+                            let _ = tx.send(Msg::Page { id, path, site, doc: None });
                         }
                     }
                     Kind::Text => {
@@ -694,9 +725,13 @@ impl App {
                     }
                 }
                 Msg::Neighbour(Some(p)) => self.open(ctx, p),
-                Msg::Page { id, path, mhtml } if id == self.open_id => {
+                Msg::Pdf { id, pdf } if id == self.open_id => {
+                    self.content = Content::Pdf(documents::PdfView::new(pdf));
+                }
+                Msg::Page { id, path, site, doc } if id == self.open_id => {
+                    self.page_doc = doc;
                     self.opened_as_page = true;
-                    self.pending_page = Some((path, mhtml));
+                    self.pending_page = Some((path, site));
                 }
                 Msg::Html(id, e) if id == self.open_id => self.page_event(ctx, e),
                 Msg::Remote { req, reply, received, shown } => {
@@ -827,13 +862,15 @@ impl App {
             Content::Image(_) => Set::Image,
             Content::Archive(_) => Set::Archive,
             Content::Compress { .. } => Set::Compress,
+            // A pdf zooms like text; the stepper scales the page width.
+            Content::Pdf(_) => Set::Text,
             Content::Empty | Content::Loading => Set::None,
         }
     }
 
     /// Starts WebView2 for a page. If it can't start, the page shows as text
     /// with the reason on top.
-    fn show_page(&mut self, ctx: &egui::Context, path: &std::path::Path, mhtml: Option<Arc<html::Mhtml>>) {
+    fn show_page(&mut self, ctx: &egui::Context, path: &std::path::Path, site: html::Site) {
         self.opened_as_page = true;
         self.page_loaded = false;
         let (tx, c, id) = (self.tx.clone(), ctx.clone(), self.open_id);
@@ -841,7 +878,7 @@ impl App {
             let _ = tx.send(Msg::Html(id, e));
             c.request_repaint();
         };
-        match html::View::new(self.hwnd, html::Site::for_file(path, mhtml), on_event) {
+        match html::View::new(self.hwnd, site, on_event) {
             Ok(v) => self.content = Content::Page(v),
             Err(e) => {
                 let banner = Some(format!("The HTML viewer couldn't start (WebView2: {e}), so this page is shown as text."));
@@ -1230,7 +1267,8 @@ impl App {
             Set::Page => {
                 self.zoom_stepper(ui, &mut row, &s);
                 row.gap();
-                if row.item(ui, "source", "source", Item::Button { active: false, enabled: true }).clicked() {
+                // A converted document's "source" would be pry's own HTML.
+                if self.page_doc.is_none() && row.item(ui, "source", "source", Item::Button { active: false, enabled: true }).clicked() {
                     self.toggle_page_source(ui.ctx());
                 }
             }
@@ -1476,14 +1514,16 @@ impl App {
                 _ => ("media", None),
             },
             Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
-            Content::Page(_) => ("html", None),
+            Content::Page(_) => (if self.page_doc.is_some() { "document" } else { "html" }, self.page_doc.map(str::to_string)),
+            Content::Pdf(v) => ("pdf", Some(format!("{} pages", v.page_count()))),
             Content::Image(v) => ("image", Some(format!("{} x {} {} via {}", v.full[0], v.full[1], v.format, v.via))),
             Content::Archive(v) => ("archive", Some(format!("{}, {} entries", v.format.label(), v.entries.len()))),
             Content::Compress { sources, .. } => ("compress", Some(format!("{} items", sources.len()))),
         };
         let settled = match view {
             "loading" => false,
-            "html" => self.page_loaded,
+            "html" | "document" => self.page_loaded,
+            "pdf" => matches!(&self.content, Content::Pdf(v) if v.rendered_any),
             "video" => play_ms.is_some() && video_ms.is_some(),
             "audio" => play_ms.is_some(),
             "media" => self.player_error.is_some(),
@@ -1578,6 +1618,7 @@ impl eframe::App for App {
                 v.ui(ui, content)
             }
             Content::Image(v) => v.ui(ui, content, self.settings.backdrop),
+            Content::Pdf(v) => v.ui(ui, content, self.settings.zoom_value()),
             Content::Archive(v) => preview = v.ui(ui, content, self.settings.zoom_value()),
             Content::Compress { sources, out, .. } => {
                 let painter = ui.painter_at(content);
@@ -1605,8 +1646,8 @@ impl eframe::App for App {
         }
         self.give_wid();
         if self.pending_page.is_some() && win::is_visible(self.hwnd) {
-            if let Some((path, mhtml)) = self.pending_page.take() {
-                self.show_page(&ctx, &path, mhtml);
+            if let Some((path, site)) = self.pending_page.take() {
+                self.show_page(&ctx, &path, site);
             }
         }
         self.place_video(&ctx, content);

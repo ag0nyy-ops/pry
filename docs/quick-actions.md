@@ -21,6 +21,7 @@ The top bar holds `convert` and, after a thin divider, a few controls that chang
 | Hex | binary and unknown files, and anything in hex view | bytes per row, zoom |
 | Page (v0.2) | html, htm, xhtml, svg, mht, mhtml | zoom, `source` |
 | Page source | a page shown as text with `source` | zoom, `page` |
+| Document (v0.5) | pdf, docx, xlsx, pptx, odt, rtf, epub… | zoom |
 | Archive (v0.4) | zip, 7z, tar.*, rar, cab, iso… | `extract all`, password (only when encrypted) |
 | Compress (v0.4) | Compress with pry on files and folders | format, password (7z only), `compress` |
 | Image (v0.4) | png, jpeg, gif, webp, avif, heic, raw, tga, exr… | zoom (`fit` or steps), backdrop (checker / black / white) |

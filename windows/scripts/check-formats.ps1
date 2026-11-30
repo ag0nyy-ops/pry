@@ -33,7 +33,7 @@ $groups = [ordered]@{
     "Animation"        = @{ want = "animation"; ext = "lottie" }
     "Fallback"         = @{ want = "hex"; ext = "unknownbin" }
 }
-$later = @{ art = "v0.6"; document = "v0.5"; "3d" = "v0.6"; animation = "v0.6" }
+$later = @{ art = "v0.6"; "3d" = "v0.6"; animation = "v0.6" }
 
 function Find-Sample($ext, $group) {
     $names = @("sample.$ext", $ext, ".$ext")
@@ -53,7 +53,7 @@ foreach ($g in $groups.Keys) {
         $row = [ordered]@{ group = $g; ext = $ext; status = ""; reason = ""; window_ms = $null; first_audio_ms = $null; first_video_ms = $null }
         if (-not $file) {
             $row.status = "not supported"
-            $row.reason = if ($later[$want]) { "no sample yet; viewer planned for $($later[$want])" } else { "no sample: the bundled ffmpeg can't write one" }
+            $row.reason = if ($later[$want]) { "no sample yet; viewer planned for $($later[$want])" } elseif ($want -in "audio", "video") { "no sample: the bundled ffmpeg can't write one" } else { "no sample here (making one needs the app that writes it)" }
             $results += $row; continue
         }
         $json = & $Exe --bench $file | Out-String
@@ -67,6 +67,7 @@ foreach ($g in $groups.Keys) {
             "html"  { $r.view -eq "html" -and $r.marks.page_loaded }
             "image" { $r.view -eq "image" }
             "archive" { $r.view -eq "archive" }
+            "document" { $r.view -eq "pdf" -or ($r.view -eq "document" -and $r.marks.page_loaded) }
             default { $false }
         }
         if ($ok) {
@@ -79,6 +80,7 @@ foreach ($g in $groups.Keys) {
                 "html"  { "page view, scripts off; page ready at $([math]::Round($r.marks.page_loaded)) ms" }
                 "image" { "image view ($($r.detail -replace '^\d+ x \d+ ',''))" }
                 "archive" { "archive view ($($r.detail))" }
+                "document" { if ($r.view -eq "pdf") { "pdf, drawn by Windows ($($r.detail))" } else { "$($r.detail) as a page, scripts off" } }
             }
         } elseif ($r.view -eq "text" -or $r.view -eq "hex") {
             $row.status = "fallback only"
