@@ -613,7 +613,12 @@ mod tests {
         assert_eq!(found.kind, crate::detect::Kind::Image, "{ext} detected as {found:?}");
         let d = decode(&path).unwrap_or_else(|e| panic!("{ext} didn't decode: {e}"));
         assert_eq!((d.width, d.height), (8, 6), "{ext}");
-        assert_eq!(d.via, "Windows Imaging Component", "{ext} should use the OS decoder");
+        // WebP's Windows codec is an optional component (the "Webp Image
+        // Extensions" app). Windows Server doesn't have it, so the CI runner
+        // falls back to the image crate. Expect the OS decoder only where
+        // Windows can decode the file itself; everything else must use it.
+        let want = if ext == "webp" && wic::decode(&path).is_err() { "image crate" } else { "Windows Imaging Component" };
+        assert_eq!(d.via, want, "{ext} decoded through the wrong decoder");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
