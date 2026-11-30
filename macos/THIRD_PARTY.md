@@ -16,7 +16,7 @@ pry links them dynamically or runs them as separate programs, so you can swap in
 - the stream output and transcode modules (`stream_out_*`). VideoLAN's own notes say these "stay under GPL".
 - the `dmxmus` demuxer, which carries a "GPL version 2 or later" notice.
 
-pry never calls stream output or transcoding, but those modules ship inside the binary. A release that bundles this VLCKit binary is therefore a combined work under the GPL. pry's MIT code is GPL-compatible, so the source stays MIT, but the **release binary** would carry GPL terms. No release has been published yet. The way out is a VLCKit build without those modules (`--disable-sout` and no `dmxmus`), built in CI.
+pry never calls stream output or transcoding, but those modules ship inside the binary. A release that bundles this VLCKit binary is therefore a combined work under the GPL. pry's MIT code is GPL-compatible, so the source stays MIT, but the **release binary** would carry GPL terms. No release has been published yet. The way out is a VLCKit build without those modules (`--disable-sout` and no `dmxmus`), built in CI. **Still open, and it blocks a macOS release.** See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for the summary of both platforms.
 
 ## FFmpeg 9.1 (`ffmpeg`, `ffprobe`: waveform peaks now, the converter in v0.3)
 
@@ -29,5 +29,5 @@ pry never calls stream output or transcoding, but those modules ship inside the 
 
 ## Not bundled
 
-- `unrar`: not used. Archive support is planned for v0.4 and its license will be checked before release.
+- `unrar`: not used. The macOS app has no archive support yet. When it does, RAR should go through libarchive (BSD-2-Clause, extract only), like the Windows build, never unrar.
 - Test samples: `scripts/make-samples.sh` generates them locally. `scripts/fetch-samples.sh` downloads them from the public FFmpeg sample archive (https://samples.ffmpeg.org) at test time. They are never committed or shipped.
