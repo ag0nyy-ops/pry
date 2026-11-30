@@ -11,6 +11,7 @@ mod convert;
 mod detect;
 mod documents;
 mod html;
+mod model;
 mod mpv;
 mod picture;
 mod resident;

@@ -78,6 +78,10 @@ Follow [docs/animation.md](../docs/animation.md): ImageIO frames for gif/apng/we
 
 Follow [docs/art.md](../docs/art.md).
 
+### 3D (v0.6)
+
+Follow [docs/model-viewer.md](../docs/model-viewer.md), with SceneKit.
+
 ### Roadmap (same as Windows)
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:

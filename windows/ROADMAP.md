@@ -18,6 +18,7 @@ What's built, what's next, and the decisions already made for later versions, so
 | v0.5 | documents: pdf (Windows renderer), office, rtf, epub as safe HTML | [docs/documents.md](../docs/documents.md) |
 | v0.6 (1/3) | animation: gif/apng/webp playback, Lottie | [docs/animation.md](../docs/animation.md) |
 | v0.6 (2/3) | 2D art: psd, ora, kra, sketch, procreate, clip, aseprite, svgz, sgi, dpx, cineon | [docs/art.md](../docs/art.md) |
+| v0.6 (3/3) | 3D: gltf/glb, obj, stl, ply, off, 3mf | [docs/model-viewer.md](../docs/model-viewer.md) |
 
 ## Resident mode (built, as asked)
 
