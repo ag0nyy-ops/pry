@@ -74,6 +74,10 @@ Follow [docs/documents.md](../docs/documents.md): PDFKit for pdf, and the same o
 
 Follow [docs/animation.md](../docs/animation.md): ImageIO frames for gif/apng/webp, and the pinned lottie light player in WKWebView with scripts on for that wrapper only.
 
+### 2D art (v0.6)
+
+Follow [docs/art.md](../docs/art.md).
+
 ### Roadmap (same as Windows)
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:

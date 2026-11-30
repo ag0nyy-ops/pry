@@ -61,6 +61,30 @@ pub fn lottie_json(path: &Path, head: &[u8], ext: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// A page showing SVG bytes as an image (svgz, v0.6): an `<img>` with a data
+/// URI never runs the SVG's scripts or loads anything.
+pub fn svg_page(svg: &[u8]) -> String {
+    format!(
+        "<!doctype html><meta charset=utf-8><style>html,body{{margin:0;height:100%}}\
+         body{{display:grid;place-items:center;background:#fff;\
+         background-image:conic-gradient(#e6e6e6 25%,#fff 0 50%,#e6e6e6 0 75%,#fff 0);background-size:16px 16px}}\
+         img{{max-width:100%;max-height:100vh}}</style><img src=\"data:image/svg+xml;base64,{}\" alt=\"\">",
+        base64(svg)
+    )
+}
+
+fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
 /// Path of the page that wraps an SVG, so it gets a checkerboard behind it
 /// and is drawn as an image (an `<img>` SVG never runs scripts or loads
 /// anything, whatever the CSP says).

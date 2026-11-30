@@ -6,6 +6,7 @@
 mod actions;
 mod app;
 mod archive;
+mod art;
 mod convert;
 mod detect;
 mod documents;

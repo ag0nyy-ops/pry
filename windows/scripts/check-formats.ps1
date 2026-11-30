@@ -33,7 +33,7 @@ $groups = [ordered]@{
     "Animation"        = @{ want = "animation"; ext = "lottie" }
     "Fallback"         = @{ want = "hex"; ext = "unknownbin" }
 }
-$later = @{ art = "v0.6"; "3d" = "v0.6" }
+$later = @{ "3d" = "v0.6" }
 
 function Find-Sample($ext, $group) {
     $names = @("sample.$ext", $ext, ".$ext")
@@ -67,6 +67,7 @@ foreach ($g in $groups.Keys) {
             "html"  { $r.view -eq "html" -and $r.marks.page_loaded }
             "image" { $r.view -eq "image" }
             "archive" { $r.view -eq "archive" }
+            "art" { $r.view -eq "image" -or ($r.view -eq "document" -and $r.marks.page_loaded) }
             "animation" { $r.view -eq "animation" -and $r.marks.page_loaded }
             "document" { $r.view -eq "pdf" -or ($r.view -eq "document" -and $r.marks.page_loaded) }
             default { $false }
@@ -81,6 +82,7 @@ foreach ($g in $groups.Keys) {
                 "html"  { "page view, scripts off; page ready at $([math]::Round($r.marks.page_loaded)) ms" }
                 "image" { "image view ($($r.detail -replace '^\d+ x \d+ ',''))" }
                 "archive" { "archive view ($($r.detail))" }
+                "art" { "image view ($($r.detail -replace '^\d+ x \d+ ',''))" }
                 "animation" { "lottie, light player (no expressions)" }
                 "document" { if ($r.view -eq "pdf") { "pdf, drawn by Windows ($($r.detail))" } else { "$($r.detail) as a page, scripts off" } }
             }
