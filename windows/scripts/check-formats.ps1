@@ -33,7 +33,7 @@ $groups = [ordered]@{
     "Animation"        = @{ want = "animation"; ext = "lottie" }
     "Fallback"         = @{ want = "hex"; ext = "unknownbin" }
 }
-$later = @{ art = "v0.6"; archive = "v0.4"; document = "v0.5"; "3d" = "v0.6"; animation = "v0.6" }
+$later = @{ art = "v0.6"; document = "v0.5"; "3d" = "v0.6"; animation = "v0.6" }
 
 function Find-Sample($ext, $group) {
     $names = @("sample.$ext", $ext, ".$ext")
@@ -66,6 +66,7 @@ foreach ($g in $groups.Keys) {
             "hex"   { $r.view -eq "hex" }
             "html"  { $r.view -eq "html" -and $r.marks.page_loaded }
             "image" { $r.view -eq "image" }
+            "archive" { $r.view -eq "archive" }
             default { $false }
         }
         if ($ok) {
@@ -77,6 +78,7 @@ foreach ($g in $groups.Keys) {
                 "hex"   { "hex view" }
                 "html"  { "page view, scripts off; page ready at $([math]::Round($r.marks.page_loaded)) ms" }
                 "image" { "image view ($($r.detail -replace '^\d+ x \d+ ',''))" }
+                "archive" { "archive view ($($r.detail))" }
             }
         } elseif ($r.view -eq "text" -or $r.view -eq "hex") {
             $row.status = "fallback only"

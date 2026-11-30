@@ -46,6 +46,7 @@ Click or drag on the waveform to seek.
 - **Waveform**: playback starts first. Then a bundled `ffmpeg` process (started with an argument array, never a shell string) decodes 8 kHz mono, and pry keeps one min/max pair per 32 ms, merged down to about one pair per pixel when drawing. Peaks show up as they decode and are cached in `%LOCALAPPDATA%\pry\peaks`, keyed by path, size and modification time.
 - **Pages** (html, htm, xhtml, svg, mht, mhtml) render in WebView2, which starts only when a page opens and only once the window is visible. JavaScript is off, every response carries a Content-Security-Policy that allows only pry's own `http://pry.localhost` origin, and that origin is answered by pry from the page's folder, so nothing is ever fetched from the network. Links out of the file aren't followed. MHTML archives are parsed by pry and served part by part. Spec: [docs/html-viewer.md](../docs/html-viewer.md).
 - **Images** decode through Windows Imaging Component first (the OS's own codecs, plus HEIC, AVIF and RAW where those extensions are installed), then the `image` crate for tga, hdr, exr, qoi and netpbm. EXIF orientation is applied, and huge images are scaled to 8192 px / 40 MP while decoding. Spec: [docs/image-viewer.md](../docs/image-viewer.md).
+- **Archives**: zip, 7z and the tar family are read by pry itself (pure Rust). rar, cab and iso go through Windows' own `tar.exe` (libarchive). Extraction never writes outside its new folder, never creates links, and only appears under its final name once it's complete. Double-click an entry to preview it. Spec: [docs/archives.md](../docs/archives.md).
 - **Converter**: the bundled ffmpeg runs as its own process (argument array, absolute paths, no console). It writes to a hidden temp file next to the source, which is renamed to a free name (`name.mp3`, `name (1).mp3`, …) only after a clean finish, so nothing is ever overwritten or left half-written. H.264 uses Windows' Media Foundation encoder. Spec: [docs/converter.md](../docs/converter.md).
 - **Text and hex** use a memory map and only decode the rows on screen. Text line positions come from a background scan that keeps every 256th line start, so a 1.5 GB text file needs about 1 MB of index. The scan reads in 1 MB chunks instead of faulting in the map. Measured on a 1.5 GB text file: 71 MB working set. On a 4.5 GB binary file: 68 MB.
 - Opening a file never runs it. Scripts and executables are only displayed.
@@ -80,42 +81,42 @@ Every extension from the spec. A row says `works` only if a real sample was open
 
 | ext | status | why |
 | --- | --- | --- |
-| `ogg` | works | plays, waveform; audio in 113 ms |
-| `oga` | works | plays, waveform; audio in 100 ms |
-| `opus` | works | plays, waveform; audio in 97 ms |
+| `ogg` | works | plays, waveform; audio in 160 ms |
+| `oga` | works | plays, waveform; audio in 82 ms |
+| `opus` | works | plays, waveform; audio in 82 ms |
 | `spx` | not supported | no sample: the bundled ffmpeg can't write one |
-| `mka` | works | plays, waveform; audio in 106 ms |
-| `weba` | works | plays, waveform; audio in 95 ms |
-| `wma` | works | plays, waveform; audio in 102 ms |
+| `mka` | works | plays, waveform; audio in 135 ms |
+| `weba` | works | plays, waveform; audio in 78 ms |
+| `wma` | works | plays, waveform; audio in 86 ms |
 | `ape` | not supported | no sample: the bundled ffmpeg can't write one |
 | `wv` | works | plays, waveform; audio in 83 ms |
-| `tta` | works | plays, waveform; audio in 102 ms |
+| `tta` | works | plays, waveform; audio in 80 ms |
 | `tak` | not supported | no sample: the bundled ffmpeg can't write one |
 | `mpc` | not supported | no sample: the bundled ffmpeg can't write one |
-| `ac3` | works | plays, waveform; audio in 90 ms |
-| `eac3` | works | plays, waveform; audio in 90 ms |
-| `dts` | works | plays, waveform; audio in 93 ms |
+| `ac3` | works | plays, waveform; audio in 78 ms |
+| `eac3` | works | plays, waveform; audio in 84 ms |
+| `dts` | works | plays, waveform; audio in 135 ms |
 | `dtshd` | not supported | no sample: the bundled ffmpeg can't write one |
-| `amr` | works | plays, waveform; audio in 90 ms |
+| `amr` | works | plays, waveform; audio in 80 ms |
 | `ra` | works | plays, waveform; audio in 95 ms |
 | `dsf` | not supported | no sample: the bundled ffmpeg can't write one |
 | `dff` | not supported | no sample: the bundled ffmpeg can't write one |
 | `shn` | not supported | no sample: the bundled ffmpeg can't write one |
-| `voc` | works | plays, waveform; audio in 91 ms |
+| `voc` | works | plays, waveform; audio in 78 ms |
 | `mod` | not supported | no sample: the bundled ffmpeg can't write one |
 | `xm` | not supported | no sample: the bundled ffmpeg can't write one |
 | `s3m` | not supported | no sample: the bundled ffmpeg can't write one |
 | `it` | not supported | no sample: the bundled ffmpeg can't write one |
-| `mp3` | works | plays, waveform; audio in 108 ms |
-| `wav` | works | plays, waveform; audio in 159 ms |
-| `flac` | works | plays, waveform; audio in 124 ms |
-| `aac` | works | plays, waveform; audio in 94 ms |
-| `m4a` | works | plays, waveform; audio in 92 ms |
-| `m4b` | works | plays, waveform; audio in 86 ms |
-| `aif` | works | plays, waveform; audio in 98 ms |
-| `aiff` | works | plays, waveform; audio in 88 ms |
-| `caf` | works | plays, waveform; audio in 98 ms |
-| `au` | works | plays, waveform; audio in 83 ms |
+| `mp3` | works | plays, waveform; audio in 84 ms |
+| `wav` | works | plays, waveform; audio in 128 ms |
+| `flac` | works | plays, waveform; audio in 80 ms |
+| `aac` | works | plays, waveform; audio in 83 ms |
+| `m4a` | works | plays, waveform; audio in 87 ms |
+| `m4b` | works | plays, waveform; audio in 93 ms |
+| `aif` | works | plays, waveform; audio in 130 ms |
+| `aiff` | works | plays, waveform; audio in 81 ms |
+| `caf` | works | plays, waveform; audio in 79 ms |
+| `au` | works | plays, waveform; audio in 82 ms |
 | `mid` | fallback only | hex view: can't play this file: unrecognized file format |
 | `midi` | fallback only | hex view: can't play this file: unrecognized file format |
 
@@ -123,39 +124,39 @@ Every extension from the spec. A row says `works` only if a real sample was open
 
 | ext | status | why |
 | --- | --- | --- |
-| `mkv` | works | plays; first frame in 792 ms |
-| `mk3d` | works | plays; first frame in 640 ms |
-| `webm` | works | plays; first frame in 649 ms |
-| `avi` | works | plays; first frame in 663 ms |
-| `flv` | works | plays; first frame in 606 ms |
-| `f4v` | works | plays; first frame in 682 ms |
-| `wmv` | works | plays; first frame in 823 ms |
-| `asf` | works | plays; first frame in 712 ms |
-| `ogv` | works | plays; first frame in 690 ms |
+| `mkv` | works | plays; first frame in 532 ms |
+| `mk3d` | works | plays; first frame in 573 ms |
+| `webm` | works | plays; first frame in 519 ms |
+| `avi` | works | plays; first frame in 544 ms |
+| `flv` | works | plays; first frame in 540 ms |
+| `f4v` | works | plays; first frame in 538 ms |
+| `wmv` | works | plays; first frame in 529 ms |
+| `asf` | works | plays; first frame in 560 ms |
+| `ogv` | works | plays; first frame in 527 ms |
 | `ogm` | not supported | no sample: the bundled ffmpeg can't write one |
-| `vob` | works | plays; first frame in 632 ms |
-| `mpg` | works | plays; first frame in 653 ms |
-| `mpeg` | works | plays; first frame in 822 ms |
-| `m2v` | works | plays; first frame in 756 ms |
-| `m2ts` | works | plays; first frame in 850 ms |
-| `mts` | works | plays; first frame in 709 ms |
-| `ts` | works | plays; first frame in 631 ms |
-| `rm` | works | plays; first frame in 554 ms |
-| `rmvb` | works | plays; first frame in 581 ms |
-| `divx` | works | plays; first frame in 667 ms |
-| `mxf` | works | plays; first frame in 672 ms |
-| `nut` | works | plays; first frame in 671 ms |
-| `ivf` | works | plays; first frame in 691 ms |
-| `y4m` | works | plays; first frame in 691 ms |
-| `dv` | works | plays; first frame in 567 ms |
-| `wtv` | works | plays; first frame in 622 ms |
+| `vob` | works | plays; first frame in 541 ms |
+| `mpg` | works | plays; first frame in 557 ms |
+| `mpeg` | works | plays; first frame in 541 ms |
+| `m2v` | works | plays; first frame in 532 ms |
+| `m2ts` | works | plays; first frame in 542 ms |
+| `mts` | works | plays; first frame in 553 ms |
+| `ts` | works | plays; first frame in 551 ms |
+| `rm` | works | plays; first frame in 564 ms |
+| `rmvb` | works | plays; first frame in 601 ms |
+| `divx` | works | plays; first frame in 550 ms |
+| `mxf` | works | plays; first frame in 584 ms |
+| `nut` | works | plays; first frame in 565 ms |
+| `ivf` | works | plays; first frame in 530 ms |
+| `y4m` | works | plays; first frame in 526 ms |
+| `dv` | works | plays; first frame in 538 ms |
+| `wtv` | works | plays; first frame in 542 ms |
 | `nsv` | not supported | no sample: the bundled ffmpeg can't write one |
 | `amv` | not supported | no sample: the bundled ffmpeg can't write one |
-| `mp4` | works | plays; first frame in 622 ms |
-| `m4v` | works | plays; first frame in 548 ms |
-| `mov` | works | plays; first frame in 557 ms |
-| `3gp` | works | plays; first frame in 623 ms |
-| `3g2` | works | plays; first frame in 587 ms |
+| `mp4` | works | plays; first frame in 535 ms |
+| `m4v` | works | plays; first frame in 558 ms |
+| `mov` | works | plays; first frame in 546 ms |
+| `3gp` | works | plays; first frame in 497 ms |
+| `3g2` | works | plays; first frame in 567 ms |
 
 **Subtitles**
 
@@ -172,12 +173,12 @@ Every extension from the spec. A row says `works` only if a real sample was open
 
 | ext | status | why |
 | --- | --- | --- |
-| `html` | works | page view, scripts off; page ready at 964 ms |
-| `htm` | works | page view, scripts off; page ready at 1141 ms |
-| `xhtml` | works | page view, scripts off; page ready at 1052 ms |
-| `svg` | works | page view, scripts off; page ready at 1017 ms |
-| `mhtml` | works | page view, scripts off; page ready at 1075 ms |
-| `mht` | works | page view, scripts off; page ready at 1064 ms |
+| `html` | works | page view, scripts off; page ready at 995 ms |
+| `htm` | works | page view, scripts off; page ready at 1009 ms |
+| `xhtml` | works | page view, scripts off; page ready at 1009 ms |
+| `svg` | works | page view, scripts off; page ready at 949 ms |
+| `mhtml` | works | page view, scripts off; page ready at 925 ms |
+| `mht` | works | page view, scripts off; page ready at 1044 ms |
 
 **Images**
 
@@ -229,26 +230,26 @@ Every extension from the spec. A row says `works` only if a real sample was open
 
 | ext | status | why |
 | --- | --- | --- |
-| `zip` | fallback only | hex view: zip, shown as hex. This version doesn't preview it yet. |
-| `tar` | fallback only | hex view: tar, shown as hex. This version doesn't preview it yet. |
-| `gz` | fallback only | hex view: gzip, shown as hex. This version doesn't preview it yet. |
-| `tgz` | fallback only | hex view: gzip, shown as hex. This version doesn't preview it yet. |
-| `bz2` | fallback only | hex view: bzip2, shown as hex. This version doesn't preview it yet. |
-| `tbz2` | fallback only | hex view: bzip2, shown as hex. This version doesn't preview it yet. |
-| `xz` | fallback only | hex view: xz, shown as hex. This version doesn't preview it yet. |
-| `txz` | fallback only | hex view: xz, shown as hex. This version doesn't preview it yet. |
-| `zst` | fallback only | hex view: zstd, shown as hex. This version doesn't preview it yet. |
-| `tzst` | fallback only | hex view: zstd, shown as hex. This version doesn't preview it yet. |
-| `7z` | fallback only | hex view: 7z, shown as hex. This version doesn't preview it yet. |
-| `rar` | not supported | no sample yet; viewer planned for v0.4 |
-| `cab` | not supported | no sample yet; viewer planned for v0.4 |
-| `iso` | not supported | no sample yet; viewer planned for v0.4 |
-| `jar` | fallback only | hex view: zip, shown as hex. This version doesn't preview it yet. |
-| `apk` | fallback only | hex view: zip, shown as hex. This version doesn't preview it yet. |
-| `ipa` | fallback only | hex view: zip, shown as hex. This version doesn't preview it yet. |
-| `cbz` | fallback only | hex view: zip, shown as hex. This version doesn't preview it yet. |
-| `cbr` | not supported | no sample yet; viewer planned for v0.4 |
-| `cb7` | not supported | no sample yet; viewer planned for v0.4 |
+| `zip` | works | archive view (zip, 1 entries) |
+| `tar` | works | archive view (tar, 1 entries) |
+| `gz` | works | archive view (tar.gz, 1 entries) |
+| `tgz` | works | archive view (tar.gz, 1 entries) |
+| `bz2` | works | archive view (tar.bz2, 1 entries) |
+| `tbz2` | works | archive view (tar.bz2, 1 entries) |
+| `xz` | works | archive view (tar.xz, 1 entries) |
+| `txz` | works | archive view (tar.xz, 1 entries) |
+| `zst` | works | archive view (tar.zst, 1 entries) |
+| `tzst` | works | archive view (tar.zst, 1 entries) |
+| `7z` | works | archive view (7z, 1 entries) |
+| `rar` | not supported | no sample: the bundled ffmpeg can't write one |
+| `cab` | not supported | no sample: the bundled ffmpeg can't write one |
+| `iso` | not supported | no sample: the bundled ffmpeg can't write one |
+| `jar` | works | archive view (zip, 1 entries) |
+| `apk` | works | archive view (zip, 1 entries) |
+| `ipa` | works | archive view (zip, 1 entries) |
+| `cbz` | works | archive view (zip, 1 entries) |
+| `cbr` | not supported | no sample: the bundled ffmpeg can't write one |
+| `cb7` | not supported | no sample: the bundled ffmpeg can't write one |
 
 **Documents**
 

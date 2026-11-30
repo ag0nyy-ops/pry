@@ -265,7 +265,8 @@ impl State {
 
 /// One conversion, running on its own thread.
 pub struct Job {
-    pub target: Target,
+    /// What it makes, for the result row: ".mp3", "folder", ".7z".
+    pub label: String,
     pub source: PathBuf,
     pub state: Arc<Mutex<State>>,
     cancel: Arc<AtomicBool>,
@@ -275,6 +276,19 @@ pub struct Job {
 
 impl Job {
     pub fn start(source: &Path, target: Target, ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>, on_change: impl Fn() + Send + 'static) -> Job {
+        Job::spawn(source, format!(".{}", target.ext()), on_change, move |src, st, ca, ch, cb| run(src, target, ffmpeg, ffprobe, st, ca, ch, cb))
+    }
+
+    /// Runs any long task (convert, extract, compress) with the same
+    /// progress, cancel and result handling. `run` gets the source, the
+    /// state to update, the cancel flag, a slot for a child process to kill
+    /// on cancel, and the repaint callback.
+    pub fn spawn(
+        source: &Path,
+        label: String,
+        on_change: impl Fn() + Send + 'static,
+        run: impl FnOnce(&Path, &Mutex<State>, &AtomicBool, &Mutex<Option<Child>>, &dyn Fn()) -> Result<PathBuf, String> + Send + 'static,
+    ) -> Job {
         let state = Arc::new(Mutex::new(State::Probing));
         let cancel = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(None));
@@ -282,7 +296,7 @@ impl Job {
         let worker = std::thread::Builder::new()
             .name("convert".into())
             .spawn(move || {
-                let end = match run(&src, target, ffmpeg, ffprobe, &st, &ca, &ch, &on_change) {
+                let end = match run(&src, &st, &ca, &ch, &on_change) {
                     Ok(p) => State::Finished(p),
                     Err(_) if ca.load(Ordering::Relaxed) => State::Cancelled,
                     Err(e) => State::Failed(e),
@@ -291,7 +305,7 @@ impl Job {
                 on_change();
             })
             .ok();
-        Job { target, source: source.to_path_buf(), state, cancel, child, worker }
+        Job { label, source: source.to_path_buf(), state, cancel, child, worker }
     }
 
     pub fn state(&self) -> State {

@@ -21,6 +21,8 @@ pub enum Set {
     Page,
     /// The image viewer (v0.4): zoom (fit or steps) and the backdrop.
     Image,
+    /// An archive (v0.4): extract, and a password field when it's encrypted.
+    Archive,
 }
 
 /// Playback speeds, 0.5x to 2x in quarter steps. mpv's `speed` property.

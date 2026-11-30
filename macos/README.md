@@ -60,6 +60,10 @@ Follow [docs/converter.md](../docs/converter.md). The macOS build already bundle
 
 Follow [docs/image-viewer.md](../docs/image-viewer.md). Use ImageIO (`CGImageSourceCreateThumbnailAtIndex` with `kCGImageSourceCreateThumbnailWithTransform` for orientation, and `kCGImageSourceThumbnailMaxPixelSize` = 8192 for the cap), which covers HEIC, AVIF, RAW and JPEG XL natively. Fall back to the same Rust-equivalent formats (tga, exr, qoi, netpbm) only if ImageIO can't read them.
 
+### Archives (v0.4)
+
+Follow [docs/archives.md](../docs/archives.md). macOS ships bsdtar (`/usr/bin/bsdtar`, libarchive) too, so rar, cab and iso can go the same way. For zip, 7z and tar.*, either the same Rust crates through a small static library or libarchive, as long as the same safety rules hold: a joined-path check per entry, no links created, and a temp folder renamed at the end.
+
 ### Roadmap (same as Windows)
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:

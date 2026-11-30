@@ -29,6 +29,10 @@ BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes. Pin a dated `a
 | `webview2-com`, `webview2-com-sys` | 0.39 | MIT (the Rust bindings) | https://github.com/wravery/webview2-rs | WebView2 COM interfaces |
 | `WebView2LoaderStatic.lib` | shipped inside `webview2-com-sys` 0.39 | **Microsoft's WebView2 SDK license, not MIT** (not yet checked line by line) | Microsoft.Web.WebView2 NuGet package | statically linked; finds the system's WebView2 runtime |
 | `image` (image viewer, v0.4) | 0.25 | MIT OR Apache-2.0 | https://github.com/image-rs/image | decodes tga, hdr, exr, qoi, netpbm (and fallbacks); encodes png, jpg, webp for the converter |
+| `zip` | 9 | MIT | https://github.com/zip-rs/zip2 | reads and writes zip (incl. AES) |
+| `sevenz-rust2` | 0.27 | Apache-2.0 | https://crates.io/crates/sevenz-rust2 | reads and writes 7z (incl. AES-256) |
+| `tar`, `flate2`, `bzip2`, `lzma-rust2`, `ruzstd` | 0.4, 1, 0.6, 0.26, 0.9 | MIT OR Apache-2.0 / Apache-2.0 (lzma-rust2) / MIT (ruzstd) | crates.io | tar and gz/bz2/xz/zst streams, all pure Rust |
+| Windows `tar.exe` (bsdtar, libarchive) | the user's, in System32 | part of Windows | preinstalled | separate process, argument array: lists and extracts rar, cab, iso. pry doesn't ship it |
 | `windows` | 0.62 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs | Windows Imaging Component bindings (the codecs themselves are the OS's) |
 | Microsoft Edge WebView2 Runtime | the user's own (Evergreen, part of Windows 11) | Microsoft | preinstalled | renders pages; pry doesn't ship it |
 
