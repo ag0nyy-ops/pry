@@ -9,7 +9,9 @@
 param(
     [string]$MpvTag = "20261111",
     [string]$MpvAsset = "mpv-dev-x86_64-20261111-git-bcde6b93cc.7z",
-    [string]$FfmpegAsset = "ffmpeg-n9.0-latest-win64-lgpl-9.0.zip"
+    # BtbN's "latest" release only keeps the current branch builds (n9.0 was
+    # dropped for n9.1), so this name moves on with ffmpeg releases.
+    [string]$FfmpegAsset = "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip"
 )
 
 $ErrorActionPreference = "Stop"
