@@ -9,6 +9,7 @@ mod convert;
 mod detect;
 mod html;
 mod mpv;
+mod picture;
 mod resident;
 #[cfg_attr(not(test), allow(dead_code))]
 mod safepath;
@@ -24,9 +25,10 @@ const USAGE: &str = "pry [file]
   --bench [file]   print window and first-audio timings as JSON, then exit
   --register       add pry to \"Open with\" for this user (defaults stay as they are)
   --unregister     remove it again
-  --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>
+  --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav|png|jpg|webp>
                    convert next to the source (never overwrites), print progress, then exit
   --tray           start hidden in the tray (resident mode, used at sign-in)
+  --quit           ask the resident pry to quit (before reinstalling)
   --bench-warm [file]
                    time a hand-off to the resident pry, print JSON, then exit";
 
@@ -106,11 +108,11 @@ fn icon() -> eframe::egui::IconData {
 /// scripts and for testing. Returns the exit code.
 fn convert_cli(rest: &[std::ffi::OsString]) -> i32 {
     let (Some(file), Some(target)) = (rest.first(), rest.get(1).and_then(|t| t.to_str())) else {
-        eprintln!("usage: pry --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>");
+        eprintln!("usage: pry --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav|png|jpg|webp>");
         return 2;
     };
     let Some(target) = convert::Target::parse(target) else {
-        eprintln!("unknown target '{target}'. Use one of: mp4 webm mp3 m4a opus flac wav");
+        eprintln!("unknown target '{target}'. Use one of: mp4 webm mp3 m4a opus flac wav png jpg webp");
         return 2;
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -165,6 +167,15 @@ fn main() {
             Some("--bench") => args.bench = true,
             Some("--bench-warm") => bench_warm = true,
             Some("--tray") => args.tray = true,
+            Some("--quit") => {
+                attach_console();
+                let req = resident::Request { path: None, bench_since: None, quit: true };
+                match resident::hand_off(&req, 1000) {
+                    resident::HandOff::Done(_) => println!("the resident pry is quitting"),
+                    resident::HandOff::NoServer => println!("no resident pry is running"),
+                }
+                return;
+            }
             Some("--register") | Some("--unregister") => {
                 attach_console();
                 let res = if a == "--register" { system::register() } else { system::unregister() };
@@ -194,6 +205,7 @@ fn main() {
     let request = |since: Option<u64>| resident::Request {
         path: args.file.as_ref().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())),
         bench_since: since,
+        quit: false,
     };
     if bench_warm {
         attach_console();

@@ -12,6 +12,7 @@ What's built, what's next, and the decisions already made for later versions, so
 | v0.2 | HTML viewer: html, htm, xhtml, svg, mht, mhtml. Scripts off, no network | [docs/html-viewer.md](../docs/html-viewer.md) |
 | v0.3 | converter: audio and video to mp4, webm, mp3, m4a, opus, flac, wav | [docs/converter.md](../docs/converter.md) |
 | — | resident mode: about 20 ms warm from launch to first frame | [docs/resident.md](../docs/resident.md) |
+| v0.4 (1/3) | image viewer; png/jpg/webp conversion | [docs/image-viewer.md](../docs/image-viewer.md) |
 
 ## Resident mode (built, as asked)
 

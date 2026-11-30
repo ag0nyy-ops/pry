@@ -36,8 +36,13 @@ fn hkcu() -> winreg::RegKey {
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
 }
 
-/// Resident mode is on unless turned off (`Resident` = 0).
+/// Resident mode is on unless turned off (`Resident` = 0). `PRY_NO_RESIDENT`,
+/// for development and tests, keeps a launch on its own: it neither hands
+/// off to a running pry nor becomes resident.
 pub fn enabled() -> bool {
+    if std::env::var_os("PRY_NO_RESIDENT").is_some() {
+        return false;
+    }
     hkcu().open_subkey(KEY).and_then(|k| k.get_value::<u32, _>("Resident")).map(|v| v != 0).unwrap_or(true)
 }
 
@@ -87,26 +92,31 @@ pub struct Request {
     /// `--bench-warm`: the client's process creation time (FILETIME), so the
     /// resident can time from the moment Windows created the new process.
     pub bench_since: Option<u64>,
+    /// `pry --quit`: the resident pry should exit (used when reinstalling,
+    /// so the new build takes over).
+    pub quit: bool,
 }
 
 /// One line: `open<TAB>bench_filetime<TAB>path<LF>`. Windows paths can't hold
 /// tabs or newlines, so no escaping is needed.
 pub fn encode(r: &Request) -> String {
     let path = r.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("open\t{}\t{}\n", r.bench_since.unwrap_or(0), path)
+    format!("{}\t{}\t{}\n", if r.quit { "quit" } else { "open" }, r.bench_since.unwrap_or(0), path)
 }
 
 pub fn decode(line: &str) -> Option<Request> {
     let mut f = line.trim_end_matches(['\r', '\n']).splitn(3, '\t');
-    if f.next()? != "open" {
-        return None;
-    }
+    let quit = match f.next()? {
+        "open" => false,
+        "quit" => true,
+        _ => return None,
+    };
     let ft: u64 = f.next()?.parse().ok()?;
     let path = f.next().unwrap_or("");
     if path.contains(['\t', '\n', '\0']) {
         return None;
     }
-    Some(Request { path: (!path.is_empty()).then(|| PathBuf::from(path)), bench_since: (ft != 0).then_some(ft) })
+    Some(Request { path: (!path.is_empty()).then(|| PathBuf::from(path)), bench_since: (ft != 0).then_some(ft), quit })
 }
 
 // ---------------------------------------------------------------------------
@@ -627,18 +637,20 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
-        let r = Request { path: Some(PathBuf::from(r"C:\Music\a song (1).ogg")), bench_since: Some(133_000_000_000_000_000) };
+        let r = Request { path: Some(PathBuf::from(r"C:\Music\a song (1).ogg")), bench_since: Some(133_000_000_000_000_000), quit: false };
         let line = encode(&r);
         assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
         assert_eq!(decode(&line), Some(r));
-        let empty = Request { path: None, bench_since: None };
+        let empty = Request { path: None, bench_since: None, quit: false };
         assert_eq!(encode(&empty), "open\t0\t\n");
         assert_eq!(decode("open\t0\t\r\n"), Some(empty));
     }
 
     #[test]
     fn bad_requests_are_dropped() {
-        assert_eq!(decode("quit\t0\tC:\\x"), None);
+        assert_eq!(decode("stop\t0\tC:\\x"), None);
+        let q = Request { path: None, bench_since: None, quit: true };
+        assert_eq!(decode(&encode(&q)), Some(q));
         assert_eq!(decode("open\tnope\tC:\\x"), None);
         assert_eq!(decode("open"), None);
         assert_eq!(decode("open\t0\tC:\\a\tb"), None);

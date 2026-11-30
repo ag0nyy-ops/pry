@@ -14,6 +14,7 @@ use crate::actions::{self, Set, Settings};
 use crate::convert;
 use crate::detect::{self, Kind};
 use crate::html;
+use crate::picture;
 use crate::resident;
 use crate::mpv::Player;
 use crate::viewer::{Mode, Source, Viewer};
@@ -39,6 +40,8 @@ enum Msg {
     /// already shown. `reply` is kept only for `--bench-warm`.
     Remote { req: resident::Request, reply: Option<resident::Reply>, received: Instant, shown: Instant },
     Tray(resident::TrayCmd),
+    /// A decoded picture. The texture is made on the UI thread.
+    Picture { id: u64, decoded: picture::Decoded, format: &'static str },
 }
 
 enum Content {
@@ -47,6 +50,7 @@ enum Content {
     Media,
     View(Viewer),
     Page(html::View),
+    Image(picture::View),
 }
 
 pub struct App {
@@ -302,6 +306,12 @@ impl App {
     fn start_resident(&mut self, ctx: &egui::Context, server: resident::Server) {
         let (tx, c, hwnd) = (self.tx.clone(), ctx.clone(), self.hwnd);
         let listening = server.listen(move |req, reply| {
+            if req.quit {
+                reply.send("ok");
+                let _ = tx.send(Msg::Tray(resident::TrayCmd::Quit));
+                c.request_repaint();
+                return;
+            }
             let received = Instant::now();
             // A hidden eframe window runs no frames, so show it from here.
             win::show_window(hwnd);
@@ -498,6 +508,21 @@ impl App {
                     Kind::Text => {
                         let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
                     }
+                    Kind::Image => match picture::decode(&path) {
+                        Ok(decoded) => {
+                            let _ = tx.send(Msg::Picture { id, decoded, format: found.name });
+                        }
+                        Err(e) => {
+                            let hint = match found.name {
+                                "heif image" => " Microsoft's HEIF Image Extensions (Microsoft Store) add a decoder.",
+                                "avif image" => " Microsoft's AV1 Video Extension (Microsoft Store) adds a decoder.",
+                                "camera raw image" | "canon raw" => " Microsoft's Raw Image Extension (Microsoft Store) adds more cameras.",
+                                _ => "",
+                            };
+                            let banner = Some(format!("{}, shown as hex: {e}.{hint}", found.name));
+                            let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
+                        }
+                    },
                     Kind::Binary => {
                         let banner = Some(format!("{}, shown as hex. This version doesn't preview it yet.", found.name));
                         let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
@@ -605,6 +630,9 @@ impl App {
                     }
                     ctx.request_repaint();
                 }
+                Msg::Picture { id, decoded, format } if id == self.open_id => {
+                    self.content = Content::Image(picture::View::new(ctx, decoded, format.trim_end_matches(" image").to_string()));
+                }
                 Msg::Tray(cmd) => match cmd {
                     resident::TrayCmd::Open => self.hide_stage = 0,
                     resident::TrayCmd::ToggleResident => self.set_resident(ctx, !resident::enabled()),
@@ -673,6 +701,7 @@ impl App {
             Content::View(v) if v.mode == Mode::Hex => Set::Hex,
             Content::View(_) => Set::Text,
             Content::Page(_) => Set::Page,
+            Content::Image(_) => Set::Image,
             Content::Empty | Content::Loading => Set::None,
         }
     }
@@ -804,6 +833,31 @@ impl App {
         }
         if pressed(Modifiers::NONE, Key::F10) {
             self.menu(ctx);
+        }
+        if matches!(self.content, Content::Image(_)) {
+            let zoom_in = pressed(Modifiers::COMMAND, Key::Equals) || pressed(Modifiers::COMMAND, Key::Plus);
+            let zoom_out = pressed(Modifiers::COMMAND, Key::Minus);
+            let fit = pressed(Modifiers::COMMAND, Key::Num0);
+            // Like a photo viewer: plain arrows walk the folder.
+            let next = pressed(Modifiers::NONE, Key::ArrowRight);
+            let prev = pressed(Modifiers::NONE, Key::ArrowLeft);
+            if let Content::Image(v) = &mut self.content {
+                if zoom_in {
+                    v.step(1);
+                }
+                if zoom_out {
+                    v.step(-1);
+                }
+                if fit {
+                    v.fit();
+                }
+            }
+            if next {
+                self.step_file(1);
+            }
+            if prev {
+                self.step_file(-1);
+            }
         }
         if matches!(self.action_set(), Set::Text | Set::Hex | Set::Page) {
             // Ctrl+= and Ctrl++ (Shift is ignored), plus the numpad keys.
@@ -968,6 +1022,29 @@ impl App {
                     }
                 }
             }
+            Set::Image => {
+                let (label, at_min, at_max) = match &self.content {
+                    Content::Image(v) => {
+                        let z = v.zoom.unwrap_or(v.shown_scale);
+                        (v.zoom_label(), z <= picture::ZOOMS[0] + 1e-3, z >= *picture::ZOOMS.last().unwrap() - 1e-3)
+                    }
+                    _ => ("fit".into(), false, false),
+                };
+                row.item(ui, "zoom-label", "zoom", Item::Label);
+                let d = row.stepper(ui, "img-zoom", &label, at_min, at_max);
+                if let Content::Image(v) = &mut self.content {
+                    match d {
+                        0 => {}
+                        i32::MIN => v.fit(),
+                        d => v.step(d),
+                    }
+                }
+                row.gap();
+                row.item(ui, "bg-label", "backdrop", Item::Label);
+                if row.item(ui, "bg", s.backdrop.label(), Item::Button { active: false, enabled: true }).clicked() {
+                    self.settings.backdrop = s.backdrop.next();
+                }
+            }
             Set::Page => {
                 self.zoom_stepper(ui, &mut row, &s);
                 row.gap();
@@ -1082,8 +1159,18 @@ impl App {
             }
             row.gap();
             row.item(ui, "conv-where", "saved next to the file", Item::Label);
+        } else if matches!(self.content, Content::Image(_)) && self.path.is_some() {
+            row.item(ui, "conv-to", "to", Item::Label);
+            for &t in convert::IMAGE_TARGETS {
+                let resp = row.item(ui, &format!("conv-{}", t.ext()), t.ext(), Item::Button { active: false, enabled: true });
+                if resp.on_hover_text(t.describe()).clicked() {
+                    action = Do::Start(t);
+                }
+            }
+            row.gap();
+            row.item(ui, "conv-where", "saved next to the file", Item::Label);
         } else {
-            row.item(ui, "conv-none", "pry converts audio and video. Other files get converters along with their viewers.", Item::Label);
+            row.item(ui, "conv-none", "pry converts audio, video and images. Other files get converters along with their viewers.", Item::Label);
         }
         ui.painter().hline(r.x_range(), r.max.y - 0.5, egui::Stroke::new(1.0, Color32::from_gray(28)));
         match action {
@@ -1201,6 +1288,7 @@ impl App {
             },
             Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
             Content::Page(_) => ("html", None),
+            Content::Image(v) => ("image", Some(format!("{} x {} {} via {}", v.full[0], v.full[1], v.format, v.via))),
         };
         let settled = match view {
             "loading" => false,
@@ -1297,6 +1385,7 @@ impl eframe::App for App {
                 v.set_hex_width(self.settings.hex_width);
                 v.ui(ui, content)
             }
+            Content::Image(v) => v.ui(ui, content, self.settings.backdrop),
             Content::Page(v) => {
                 v.set_zoom(self.settings.zoom_value() as f64);
                 let ppp = ctx.pixels_per_point();

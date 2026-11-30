@@ -19,6 +19,8 @@ pub enum Set {
     Hex,
     /// The HTML viewer: zoom, and source to see the markup.
     Page,
+    /// The image viewer (v0.4): zoom (fit or steps) and the backdrop.
+    Image,
 }
 
 /// Playback speeds, 0.5x to 2x in quarter steps. mpv's `speed` property.
@@ -40,11 +42,13 @@ pub struct Settings {
     pub speed: usize,
     pub zoom: usize,
     pub hex_width: usize,
+    /// What shows behind transparent pixels in the image viewer.
+    pub backdrop: crate::picture::Backdrop,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { looping: false, speed: SPEED_DEFAULT, zoom: ZOOM_DEFAULT, hex_width: HEX_WIDTH_DEFAULT }
+        Settings { looping: false, speed: SPEED_DEFAULT, zoom: ZOOM_DEFAULT, hex_width: HEX_WIDTH_DEFAULT, backdrop: crate::picture::Backdrop::Checker }
     }
 }
 
