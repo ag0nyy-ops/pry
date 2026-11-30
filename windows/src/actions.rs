@@ -27,6 +27,8 @@ pub enum Set {
     Compress,
     /// The 3D viewer (v0.6): zoom and reset the view.
     Model,
+    /// The code editor (v0.7): zoom, and edit or save.
+    Editor,
 }
 
 /// Playback speeds, 0.5x to 2x in quarter steps. mpv's `speed` property.

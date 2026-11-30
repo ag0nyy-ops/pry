@@ -1,4 +1,4 @@
-// pry Â· Â© 2026 Jay Â· https://github.com/ag0nyy-ops/pry Â· MIT, see LICENSE
+// pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
 //! The window: a black tab bar with `convert`, and the content below it.
 
 use std::io::Read;
@@ -18,6 +18,7 @@ use crate::detect::{self, Kind};
 use crate::documents;
 use crate::html;
 use crate::model;
+use crate::editor;
 use crate::picture;
 use crate::resident;
 use crate::mpv::Player;
@@ -52,6 +53,8 @@ enum Msg {
     Animation { id: u64, frames: picture::Frames, format: &'static str },
     /// A 3D model (v0.6).
     Model { id: u64, mesh: model::Mesh, format: &'static str },
+    /// A text or code file in the editor (v0.7).
+    Editor { id: u64, editor: Box<editor::Editor> },
     Archive { id: u64, format: archive::Format, entries: Vec<archive::Entry> },
     /// An entry pulled out of `archive` to look at.
     Preview { file: PathBuf, archive: PathBuf },
@@ -69,6 +72,7 @@ enum Content {
     Archive(archive::View),
     Pdf(documents::PdfView),
     Model(model::View),
+    Editor(editor::Editor),
     /// "Compress with pry": the items, the chosen format, when the last
     /// item arrived (items that arrive together join one session).
     Compress { sources: Vec<PathBuf>, out: archive::Out, last: Instant },
@@ -174,7 +178,7 @@ impl BarRow {
         self.x += 11.0;
     }
 
-    /// "âˆ’  value  +": the ends step, the value resets.
+    /// "−  value  +": the ends step, the value resets.
     fn stepper(&mut self, ui: &mut egui::Ui, id: &str, value: &str, at_min: bool, at_max: bool) -> i32 {
         let mut out = 0;
         if self.item(ui, &format!("{id}-"), "\u{2212}", Item::Button { active: false, enabled: !at_min }).clicked() {
@@ -390,6 +394,45 @@ impl App {
         }
     }
 
+    /// Before anything that would drop unsaved edits: ask. Yes saves first,
+    /// No discards, Cancel stays. True means go ahead.
+    fn confirm_leave(&mut self) -> bool {
+        let Content::Editor(e) = &mut self.content else { return true };
+        if !e.dirty {
+            return true;
+        }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDCANCEL, IDYES, MB_ICONWARNING, MB_YESNOCANCEL};
+        let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let text: Vec<u16> = format!("Save changes to {name}?").encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = "pry".encode_utf16().chain(Some(0)).collect();
+        let answer = unsafe { MessageBoxW(self.hwnd as _, text.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) };
+        match answer {
+            IDYES => match e.save() {
+                Ok(()) => true,
+                Err(err) => {
+                    e.message = Some(format!("couldn't save: {err}"));
+                    false
+                }
+            },
+            IDCANCEL => false,
+            _ => true,
+        }
+    }
+
+    fn save_editor(&mut self) {
+        if let Content::Editor(e) = &mut self.content {
+            if e.editing && e.dirty {
+                if let Err(err) = e.save() {
+                    e.message = Some(format!("couldn't save: {err}"));
+                }
+            }
+        }
+    }
+
+    fn editor_editing(&self) -> bool {
+        matches!(&self.content, Content::Editor(e) if e.editing)
+    }
+
     /// Extracts the open archive next to itself, with progress in the
     /// convert row.
     fn start_extract(&mut self, ctx: &egui::Context) {
@@ -461,6 +504,9 @@ impl App {
 
     /// Ctrl+Q, the menu or the tray: really quit.
     fn quit(&mut self, ctx: &egui::Context) {
+        if !self.confirm_leave() {
+            return;
+        }
         self.quitting = true;
         if win::is_visible(self.hwnd) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -485,6 +531,9 @@ impl App {
 
     /// Ctrl+W: to the tray when resident, else quit.
     fn close_window(&mut self, ctx: &egui::Context) {
+        if !self.confirm_leave() {
+            return;
+        }
         if self.resident_on {
             self.to_tray(ctx);
         } else {
@@ -536,6 +585,9 @@ impl App {
     /// Opens a file. Detection reads 64 KB on a worker thread; the window
     /// never waits on disk.
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if !self.confirm_leave() {
+            return;
+        }
         self.open_id += 1;
         let id = self.open_id;
         self.content = Content::Loading;
@@ -651,6 +703,16 @@ impl App {
                             let _ = tx.send(Msg::Page { id, path, site, doc: None });
                         }
                     }
+                    // Text up to 50 MB opens in the editor (read-only until Ctrl+Shift+E);
+                    // bigger files stay in the memory-mapped view, without shading.
+                    Kind::Text if std::fs::metadata(&path).is_ok_and(|m| m.len() <= editor::MAX_EDIT_BYTES) => match editor::Editor::open(&path) {
+                        Ok(e) => {
+                            let _ = tx.send(Msg::Editor { id, editor: Box::new(e) });
+                        }
+                        Err(_) => {
+                            let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
+                        }
+                    },
                     Kind::Text => {
                         let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
                     }
@@ -823,6 +885,9 @@ impl App {
                     }
                     ctx.request_repaint();
                 }
+                Msg::Editor { id, editor } if id == self.open_id => {
+                    self.content = Content::Editor(*editor);
+                }
                 Msg::Model { id, mesh, format } if id == self.open_id => {
                     self.content = Content::Model(model::View::new(mesh, format));
                 }
@@ -870,7 +935,10 @@ impl App {
         }
     }
 
-    fn step_file(&self, step: i32) {
+    fn step_file(&mut self, step: i32) {
+        if !self.confirm_leave() {
+            return;
+        }
         let Some(cur) = self.path.clone() else { return };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -916,6 +984,7 @@ impl App {
             // A pdf zooms like text; the stepper scales the page width.
             Content::Pdf(_) => Set::Text,
             Content::Model(_) => Set::Model,
+            Content::Editor(_) => Set::Editor,
             Content::Empty | Content::Loading => Set::None,
         }
     }
@@ -989,7 +1058,11 @@ impl App {
     }
 
     fn toggle_view_mode(&mut self, ctx: &egui::Context) {
-        if let (Content::Page(_), Some(path)) = (&self.content, self.path.clone()) {
+        let leaving_editor = matches!(self.content, Content::Editor(_));
+        if leaving_editor && !self.confirm_leave() {
+            return;
+        }
+        if let (true, Some(path)) = (matches!(self.content, Content::Page(_) | Content::Editor(_)), self.path.clone()) {
             let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
             std::thread::spawn(move || {
                 let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner: None });
@@ -1021,10 +1094,21 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::L) {
             self.toggle_loop();
         }
-        if pressed(Modifiers::COMMAND, Key::E) {
+        // Ctrl+Shift+E edits (v0.7); checked first, since Ctrl+E would
+        // otherwise match it too. Ctrl+E stays convert.
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::E) {
+            if let Content::Editor(e) = &mut self.content {
+                e.toggle_editing();
+            }
+        } else if pressed(Modifiers::COMMAND, Key::E) {
             self.convert_open = !self.convert_open;
         }
-        if pressed(Modifiers::COMMAND, Key::H) {
+        if matches!(self.content, Content::Editor(_)) && pressed(Modifiers::COMMAND, Key::S) {
+            self.save_editor();
+        }
+        // While editing, Ctrl+H is replace and Ctrl+arrows move by word.
+        let editing = self.editor_editing();
+        if !editing && pressed(Modifiers::COMMAND, Key::H) {
             self.toggle_view_mode(ctx);
         }
         if pressed(Modifiers::COMMAND, Key::Q) {
@@ -1033,10 +1117,10 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::W) {
             self.close_window(ctx);
         }
-        if pressed(Modifiers::COMMAND, Key::ArrowRight) {
+        if !editing && pressed(Modifiers::COMMAND, Key::ArrowRight) {
             self.step_file(1);
         }
-        if pressed(Modifiers::COMMAND, Key::ArrowLeft) {
+        if !editing && pressed(Modifiers::COMMAND, Key::ArrowLeft) {
             self.step_file(-1);
         }
         if pressed(Modifiers::NONE, Key::F11) {
@@ -1216,6 +1300,23 @@ impl App {
             row.gap();
         }
         match set {
+            Set::Editor => {
+                self.zoom_stepper(ui, &mut row, &s);
+                row.gap();
+                let (editing, dirty, editable) = match &self.content {
+                    Content::Editor(e) => (e.editing, e.dirty, e.editable),
+                    _ => (false, false, false),
+                };
+                if editing {
+                    if row.item(ui, "ed-save", "save", Item::Button { active: false, enabled: dirty }).clicked() {
+                        self.save_editor();
+                    }
+                } else if row.item(ui, "ed-edit", "edit", Item::Button { active: false, enabled: editable }).on_hover_text("Ctrl+Shift+E").clicked() {
+                    if let Content::Editor(e) = &mut self.content {
+                        e.toggle_editing();
+                    }
+                }
+            }
             Set::Model => {
                 row.item(ui, "zoom-label", "zoom", Item::Label);
                 let d = row.stepper(ui, "model-zoom", "view", false, false);
@@ -1604,6 +1705,7 @@ impl App {
             Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
             Content::Page(_) => (match self.page_doc { Some("lottie") => "animation", Some(_) => "document", None => "html" }, self.page_doc.map(str::to_string)),
             Content::Pdf(v) => ("pdf", Some(format!("{} pages", v.page_count()))),
+            Content::Editor(e) => ("text", e.lang().map(|l| format!("{l:?}, {} syntax errors", e.error_count()))),
             Content::Model(v) => ("3d", Some(format!("{} triangles {}", v.triangles, v.format))),
             Content::Image(v) => ("image", Some(format!("{} x {} {} via {}", v.full[0], v.full[1], v.format, v.via))),
             Content::Archive(v) => ("archive", Some(format!("{}, {} entries", v.format.label(), v.entries.len()))),
@@ -1670,9 +1772,19 @@ impl eframe::App for App {
             self.warm_player(&ctx);
         }
         // The close button: to the tray when resident.
-        if self.resident_on && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.to_tray(&ctx);
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            let dirty = matches!(&self.content, Content::Editor(e) if e.dirty);
+            if self.resident_on || dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.confirm_leave() {
+                    if self.resident_on {
+                        self.to_tray(&ctx);
+                    } else {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
         }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -1713,6 +1825,7 @@ impl eframe::App for App {
             Content::Image(v) => v.ui(ui, content, self.settings.backdrop),
             Content::Pdf(v) => v.ui(ui, content, self.settings.zoom_value()),
             Content::Model(v) => v.ui(ui, content),
+            Content::Editor(e) => e.ui(ui, content, self.settings.zoom_value()),
             Content::Archive(v) => preview = v.ui(ui, content, self.settings.zoom_value()),
             Content::Compress { sources, out, .. } => {
                 let painter = ui.painter_at(content);

@@ -10,6 +10,7 @@ mod art;
 mod convert;
 mod detect;
 mod documents;
+mod editor;
 mod html;
 mod model;
 mod mpv;

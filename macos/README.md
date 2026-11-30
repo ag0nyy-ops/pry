@@ -82,6 +82,10 @@ Follow [docs/art.md](../docs/art.md).
 
 Follow [docs/model-viewer.md](../docs/model-viewer.md), with SceneKit.
 
+### Code editor (v0.7)
+
+Follow [docs/editor.md](../docs/editor.md).
+
 ### Roadmap (same as Windows)
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:
