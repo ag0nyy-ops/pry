@@ -10,16 +10,16 @@ No third-party binaries are committed to git. `scripts/fetch-deps.ps1` downloads
 | Binary | Version checked | License | Source | How pry uses it |
 | --- | --- | --- | --- | --- |
 | `libmpv-2.dll` | mpv v0.42.0-38-gbcde6b93c, shinchiro build `20261111` | **GPL-2.0-or-later** (built without `-Dgpl=false`; read from the dll's own `mpv-configuration` property) | https://github.com/mpv-player/mpv · build: https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111 | loaded at runtime with `LoadLibrary`, only when a media file opens |
-| `ffmpeg.exe`, `ffprobe.exe` | n9.0.2-982-g836df4e858 (BtbN `ffmpeg-n9.0-latest-win64-lgpl-9.0.zip`) | **LGPL-3.0-or-later** (`--enable-version3`, no `--enable-gpl`, no `--enable-nonfree`; libx264/libx265 disabled) | https://ffmpeg.org · build: https://github.com/BtbN/FFmpeg-Builds | separate process, argument array, never a shell string: waveform peaks, and the converter (v0.3) |
+| `ffmpeg.exe`, `ffprobe.exe` | n9.1 (BtbN `ffmpeg-n9.1-latest-win64-lgpl-9.1.zip`; was n9.0.2-982-g836df4e858 until BtbN dropped the n9.0 builds) | **LGPL-3.0-or-later** (`--enable-version3`, no `--enable-gpl`, no `--enable-nonfree`; libx264/libx265 disabled) | https://ffmpeg.org · build: https://github.com/BtbN/FFmpeg-Builds | separate process, argument array, never a shell string: waveform peaks, and the converter (v0.3) |
 
 `fetch-deps.ps1` prints the SHA-256 of each download. The values from the last fetch:
 
 ```
 273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452  mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
-2426cf761616fa4178200dcaea3431a1dddef2b33afbf4d792c4ec376ee6790f  ffmpeg-n9.0-latest-win64-lgpl-9.0.zip
+2426cf761616fa4178200dcaea3431a1dddef2b33afbf4d792c4ec376ee6790f  ffmpeg-n9.0-latest-win64-lgpl-9.0.zip (no longer published)
 ```
 
-BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes. Pin a dated `autobuild-*` tag before a release.
+BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes, and it only keeps the current ffmpeg branch, so the asset name moves too (n9.0 disappeared in late November 2026). Pin a dated `autobuild-*` tag before a release.
 
 ## Linked into pry.exe (HTML viewer, v0.2)
 
