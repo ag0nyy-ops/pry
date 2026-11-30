@@ -64,6 +64,8 @@ Follow [docs/image-viewer.md](../docs/image-viewer.md). Use ImageIO (`CGImageSou
 
 Follow [docs/archives.md](../docs/archives.md). macOS ships bsdtar (`/usr/bin/bsdtar`, libarchive) too, so rar, cab and iso can go the same way. For zip, 7z and tar.*, either the same Rust crates through a small static library or libarchive, as long as the same safety rules hold: a joined-path check per entry, no links created, and a temp folder renamed at the end.
 
+Compressing (same doc, "Compressing"): use a Finder Quick Action or Services entry for "Compress with pry", gather several items into one archive the same way, and write the same formats. Never rar.
+
 ### Roadmap (same as Windows)
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:

@@ -58,6 +58,9 @@ enum Content {
     Page(html::View),
     Image(picture::View),
     Archive(archive::View),
+    /// "Compress with pry": the items, the chosen format, when the last
+    /// item arrived (items that arrive together join one session).
+    Compress { sources: Vec<PathBuf>, out: archive::Out, last: Instant },
 }
 
 pub struct App {
@@ -314,6 +317,10 @@ impl App {
                 ctx.request_repaint();
             });
         }
+        if !args.compress.is_empty() {
+            app.content = Content::Compress { sources: args.compress.clone(), out: archive::Out::Zip, last: Instant::now() };
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title("compress - pry".into()));
+        }
         if let Some(f) = args.file {
             app.open(&cc.egui_ctx, f);
         }
@@ -383,6 +390,18 @@ impl App {
         let c = ctx.clone();
         self.convert_job = Some(convert::Job::spawn(&path, "folder".into(), move || c.request_repaint(), move |src, st, ca, ch, cb| {
             archive::extract_all(src, format, pw.as_deref(), total, st, ca, ch, cb).map(|(p, _)| p).map_err(|e| e.to_string())
+        }));
+        self.convert_open = true;
+    }
+
+    fn start_compress(&mut self, ctx: &egui::Context) {
+        let Content::Compress { sources, out, .. } = &self.content else { return };
+        let (sources, out) = (sources.clone(), *out);
+        let Some(first) = sources.first().cloned() else { return };
+        let pw = (out.takes_password() && !self.archive_password.is_empty()).then(|| self.archive_password.clone());
+        let c = ctx.clone();
+        self.convert_job = Some(convert::Job::spawn(&first, format!(".{}", out.ext()), move || c.request_repaint(), move |_, st, ca, _, cb| {
+            archive::compress(&sources, out, pw.as_deref(), st, ca, cb).map_err(|e| e.to_string())
         }));
         self.convert_open = true;
     }
@@ -682,6 +701,26 @@ impl App {
                 Msg::Html(id, e) if id == self.open_id => self.page_event(ctx, e),
                 Msg::Remote { req, reply, received, shown } => {
                     self.hide_stage = 0;
+                    if req.compress {
+                        let Some(p) = req.path else { continue };
+                        // Explorer runs the verb once per selected item; items
+                        // within a second of each other join one session.
+                        match &mut self.content {
+                            Content::Compress { sources, last, .. } if last.elapsed().as_millis() < 1000 => {
+                                if !sources.contains(&p) {
+                                    sources.push(p);
+                                }
+                                *last = Instant::now();
+                            }
+                            _ => {
+                                self.open_id += 1;
+                                self.path = None;
+                                self.content = Content::Compress { sources: vec![p], out: archive::Out::Zip, last: Instant::now() };
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Title("compress - pry".into()));
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(p) = req.path {
                         self.open(ctx, p);
                     }
@@ -787,6 +826,7 @@ impl App {
             Content::Page(_) => Set::Page,
             Content::Image(_) => Set::Image,
             Content::Archive(_) => Set::Archive,
+            Content::Compress { .. } => Set::Compress,
             Content::Empty | Content::Loading => Set::None,
         }
     }
@@ -1083,6 +1123,32 @@ impl App {
             row.gap();
         }
         match set {
+            Set::Compress => {
+                let current = match &self.content {
+                    Content::Compress { out, .. } => *out,
+                    _ => archive::Out::Zip,
+                };
+                row.item(ui, "to-label", "to", Item::Label);
+                for &o in archive::OUTS {
+                    if row.item(ui, &format!("out-{}", o.ext()), o.ext(), Item::Button { active: o == current, enabled: true }).clicked() {
+                        if let Content::Compress { out, .. } = &mut self.content {
+                            *out = o;
+                        }
+                    }
+                }
+                if current.takes_password() {
+                    row.gap();
+                    row.item(ui, "cpw-label", "password", Item::Label);
+                    let r = Rect::from_min_size(Pos2::new(row.x, rect.center().y - 10.0), Vec2::new(150.0, 20.0));
+                    ui.put(r, egui::TextEdit::singleline(&mut self.archive_password).password(true).hint_text("optional").font(FontId::proportional(13.0)));
+                    row.x += 158.0;
+                }
+                row.gap();
+                let busy = self.convert_job.as_ref().is_some_and(|j| !j.state().is_over());
+                if row.item(ui, "compress-go", "compress", Item::Button { active: false, enabled: !busy }).clicked() {
+                    self.start_compress(ui.ctx());
+                }
+            }
             Set::Archive => {
                 // A failed try that wanted a password shows the field.
                 if let Some(convert::State::Failed(e)) = self.convert_job.as_ref().map(|j| j.state()) {
@@ -1413,6 +1479,7 @@ impl App {
             Content::Page(_) => ("html", None),
             Content::Image(v) => ("image", Some(format!("{} x {} {} via {}", v.full[0], v.full[1], v.format, v.via))),
             Content::Archive(v) => ("archive", Some(format!("{}, {} entries", v.format.label(), v.entries.len()))),
+            Content::Compress { sources, .. } => ("compress", Some(format!("{} items", sources.len()))),
         };
         let settled = match view {
             "loading" => false,
@@ -1512,6 +1579,19 @@ impl eframe::App for App {
             }
             Content::Image(v) => v.ui(ui, content, self.settings.backdrop),
             Content::Archive(v) => preview = v.ui(ui, content, self.settings.zoom_value()),
+            Content::Compress { sources, out, .. } => {
+                let painter = ui.painter_at(content);
+                let mut y = content.min.y + 12.0;
+                let head = format!("compress {} {} into a new .{} next to them", sources.len(), if sources.len() == 1 { "item" } else { "items" }, out.ext());
+                painter.text(Pos2::new(content.min.x + 12.0, y), egui::Align2::LEFT_TOP, head, FontId::proportional(14.0), Color32::from_gray(230));
+                y += 28.0;
+                for s in sources.iter().take(200) {
+                    let kind = if s.is_dir() { "folder" } else { "file" };
+                    painter.text(Pos2::new(content.min.x + 12.0, y), egui::Align2::LEFT_TOP, kind, FontId::monospace(13.0), Color32::from_gray(120));
+                    painter.text(Pos2::new(content.min.x + 76.0, y), egui::Align2::LEFT_TOP, s.display().to_string(), FontId::monospace(13.0), Color32::from_gray(225));
+                    y += 20.0;
+                }
+            }
             Content::Page(v) => {
                 v.set_zoom(self.settings.zoom_value() as f64);
                 let ppp = ctx.pixels_per_point();

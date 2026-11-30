@@ -30,6 +30,8 @@ const USAGE: &str = "pry [file]
                    convert next to the source (never overwrites), print progress, then exit
   --extract <archive> [--password pw]
                    extract next to the archive into a new folder, then exit
+  --compress <files...> [--to zip|7z|tar|tar.gz|tar.xz|tar.zst|tar.bz2] [--password pw]
+                   pack next to the first item (without --to: choose in the window)
   --tray           start hidden in the tray (resident mode, used at sign-in)
   --quit           ask the resident pry to quit (before reinstalling)
   --bench-warm [file]
@@ -43,6 +45,8 @@ pub struct Args {
     pub resident: Option<resident::Server>,
     /// Start hidden in the tray (sign-in autostart).
     pub tray: bool,
+    /// `--compress` without `--to`: open the compress view for these.
+    pub compress: Vec<PathBuf>,
 }
 
 /// libmpv started from `main`, in parallel with window and GL setup, which
@@ -197,11 +201,77 @@ fn extract_cli(rest: &[std::ffi::OsString]) -> i32 {
     1
 }
 
-fn main() {
-    let started = std::time::Instant::now();
+/// `pry --compress <paths...> --to <format> [--password pw]`: pack without a
+/// window. Returns the exit code.
+fn compress_cli(rest: &[std::ffi::OsString]) -> i32 {
+    let mut paths = Vec::new();
+    let (mut to, mut password) = (None, None);
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.to_str() {
+            Some("--to") => to = it.next().and_then(|v| v.to_str()).and_then(archive::Out::parse),
+            Some("--password") => password = it.next().map(|v| v.to_string_lossy().into_owned()),
+            _ => paths.push(std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a))),
+        }
+    }
+    if rest.iter().zip(rest.iter().skip(1)).any(|(a, b)| a == "--to" && b.to_string_lossy().eq_ignore_ascii_case("rar")) {
+        eprintln!("pry never writes rar (it only extracts it). Try 7z or zip.");
+        return 2;
+    }
+    let Some(out) = to else {
+        eprintln!("usage: pry --compress <files or folders> --to <zip|7z|tar|tar.gz|tar.xz|tar.zst|tar.bz2> [--password pw]");
+        return 2;
+    };
+    if paths.is_empty() {
+        eprintln!("nothing to compress");
+        return 2;
+    }
+    if password.is_some() && !out.takes_password() {
+        eprintln!("only 7z takes a password");
+        return 2;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let first = paths[0].clone();
+    let job = convert::Job::spawn(
+        &first,
+        format!(".{}", out.ext()),
+        move || {
+            let _ = tx.send(());
+        },
+        move |_, st, ca, _, cb| archive::compress(&paths, out, password.as_deref(), st, ca, cb).map_err(|e| e.to_string()),
+    );
+    while rx.recv().is_ok() {
+        match job.state() {
+            convert::State::Finished(p) => {
+                println!("saved {}", p.display());
+                return 0;
+            }
+            convert::State::Failed(e) => {
+                eprintln!("couldn't compress: {e}");
+                return 1;
+            }
+            convert::State::Cancelled => return 1,
+            _ => {}
+        }
+    }
+    1
+}
+
+fn main() {    let started = std::time::Instant::now();
     let started_ms = win::ms_since_process_start();
 
-    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // `--compress <paths>`: with `--to`, pack and exit; without, open the
+    // compress view (`Compress with pry` in Explorer runs this).
+    let mut compress_paths: Vec<PathBuf> = Vec::new();
+    if argv.first().is_some_and(|a| a == "--compress") {
+        if argv.iter().any(|a| a == "--to") {
+            attach_console();
+            std::process::exit(compress_cli(&argv[1..]));
+        }
+        compress_paths = argv[1..].iter().map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a))).collect();
+        argv.clear();
+    }
     if argv.first().is_some_and(|a| a == "--convert") {
         attach_console();
         std::process::exit(convert_cli(&argv[1..]));
@@ -210,7 +280,7 @@ fn main() {
         attach_console();
         std::process::exit(extract_cli(&argv[1..]));
     }
-    let mut args = Args { file: None, bench: false, prestart: None, resident: None, tray: false };
+    let mut args = Args { file: None, bench: false, prestart: None, resident: None, tray: false, compress: Vec::new() };
     let mut bench_warm = false;
     for a in argv {
         match a.to_str() {
@@ -219,7 +289,7 @@ fn main() {
             Some("--tray") => args.tray = true,
             Some("--quit") => {
                 attach_console();
-                let req = resident::Request { path: None, bench_since: None, quit: true };
+                let req = resident::Request { path: None, bench_since: None, quit: true, compress: false };
                 match resident::hand_off(&req, 1000) {
                     resident::HandOff::Done(_) => println!("the resident pry is quitting"),
                     resident::HandOff::NoServer => println!("no resident pry is running"),
@@ -256,6 +326,7 @@ fn main() {
         path: args.file.as_ref().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())),
         bench_since: since,
         quit: false,
+        compress: false,
     };
     if bench_warm {
         attach_console();
@@ -270,9 +341,22 @@ fn main() {
     }
     // --bench always measures a cold start, and never stays resident.
     if !args.bench && resident::enabled() {
+        // Each item goes to the resident pry, which gathers items that
+        // arrive together into one compress session.
+        if !compress_paths.is_empty() {
+            let all = compress_paths.iter().all(|p| {
+                let req = resident::Request { path: Some(p.clone()), bench_since: None, quit: false, compress: true };
+                matches!(resident::hand_off(&req, 0), resident::HandOff::Done(_))
+            });
+            if all {
+                return;
+            }
+        }
         let req = request(None);
-        if let resident::HandOff::Done(_) = resident::hand_off(&req, 0) {
-            return;
+        if compress_paths.is_empty() {
+            if let resident::HandOff::Done(_) = resident::hand_off(&req, 0) {
+                return;
+            }
         }
         match resident::claim() {
             resident::Claim::Server(s) => args.resident = Some(s),
@@ -289,6 +373,7 @@ fn main() {
         // Started at sign-in, but pry is already resident or turned off.
         return;
     }
+    args.compress = compress_paths;
     args.prestart = args.file.clone().map(prestart);
 
     let title = args

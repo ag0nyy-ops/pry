@@ -11,6 +11,8 @@ pry.exe --register      add pry to "Open with" for your user (your default apps 
 pry.exe --unregister    remove it again
 pry.exe --bench file    print timings as JSON, then exit
 pry.exe --convert file mp3    convert next to the file (never overwrites), then exit
+pry.exe --extract archive.zip   extract next to it into a new folder
+pry.exe --compress folder --to 7z [--password pw]   pack next to it (zip, 7z, tar, tar.gz/xz/zst/bz2)
 pry.exe --tray          start hidden in the tray (what "Start pry when I sign in" runs)
 pry.exe --bench-warm file     time a hand-off to the pry already in the tray
 ```
