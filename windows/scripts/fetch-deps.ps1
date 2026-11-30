@@ -9,7 +9,9 @@
 param(
     [string]$MpvTag = "20261111",
     [string]$MpvAsset = "mpv-dev-x86_64-20261111-git-bcde6b93cc.7z",
-    [string]$FfmpegAsset = "ffmpeg-n9.0-latest-win64-lgpl-9.0.zip"
+    # BtbN's "latest" release only keeps the current branch builds (n9.0 was
+    # dropped for n9.1), so this name moves on with ffmpeg releases.
+    [string]$FfmpegAsset = "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip"
 )
 
 $ErrorActionPreference = "Stop"
@@ -51,5 +53,18 @@ if (-not (Test-Path (Join-Path $vendor "ffmpeg.exe"))) {
     $lic = Get-ChildItem $x -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
     if ($lic) { Copy-Item $lic.FullName (Join-Path $vendor "FFMPEG-LICENSE.txt") }
 }
+
+# lottie-web "light" player for Lottie animations (v0.6). The light build has
+# no expression support (no eval, no new Function), so an animation file is
+# only ever data. Pinned version and SHA-256: a different file fails here.
+$lottie = Join-Path $vendor "lottie_light.min.js"
+if (-not (Test-Path $lottie)) {
+    Invoke-WebRequest -UseBasicParsing "https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie_light.min.js" -OutFile $lottie
+    Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/airbnb/lottie-web/v5.12.2/LICENSE.md" -OutFile (Join-Path $vendor "LOTTIE-LICENSE.txt")
+}
+$want = "23cd2c01be3d4da8bb664645d03afaff40879c62dc5f8dfe075ab3aa35c108f3"
+$got = (Get-FileHash $lottie -Algorithm SHA256).Hash.ToLower()
+if ($got -ne $want) { Remove-Item $lottie; throw "lottie_light.min.js hash $got isn't the pinned $want" }
+Write-Host "sha256 $got  lottie_light.min.js (pinned)"
 
 Get-ChildItem $vendor -File | ForEach-Object { Write-Host "ok $($_.Name) $([math]::Round($_.Length / 1MB, 1)) MB" }

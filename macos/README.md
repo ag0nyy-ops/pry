@@ -70,6 +70,10 @@ Compressing (same doc, "Compressing"): use a Finder Quick Action or Services ent
 
 Follow [docs/documents.md](../docs/documents.md): PDFKit for pdf, and the same office/rtf/epub → HTML conversions shown in the locked-down WKWebView.
 
+### Animation (v0.6)
+
+Follow [docs/animation.md](../docs/animation.md): ImageIO frames for gif/apng/webp, and the pinned lottie light player in WKWebView with scripts on for that wrapper only.
+
 ### Roadmap (same as Windows)
 
 The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:

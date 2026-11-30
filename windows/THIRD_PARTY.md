@@ -33,6 +33,7 @@ BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes. Pin a dated `a
 | `sevenz-rust2` | 0.27 | Apache-2.0 | https://crates.io/crates/sevenz-rust2 | reads and writes 7z (incl. AES-256) |
 | `tar`, `flate2`, `bzip2`, `lzma-rust2`, `ruzstd` | 0.4, 1, 0.6, 0.26, 0.9 | MIT OR Apache-2.0 / Apache-2.0 (lzma-rust2) / MIT (ruzstd) | crates.io | tar and gz/bz2/xz/zst streams, all pure Rust |
 | Windows `tar.exe` (bsdtar, libarchive) | the user's, in System32 | part of Windows | preinstalled | separate process, argument array: lists and extracts rar, cab, iso. pry doesn't ship it |
+| lottie-web `lottie_light.min.js` | 5.12.2, SHA-256 pinned in fetch-deps.ps1 | MIT (`LOTTIE-LICENSE.txt` shipped next to it) | https://github.com/airbnb/lottie-web | plays Lottie animations on pry's wrapper page; the light build has no expression support |
 | `quick-xml` | 0.42 | MIT | https://crates.io/crates/quick-xml | reads docx, pptx, odt, odp and epub XML |
 | `calamine` | 0.38 | MIT | https://crates.io/crates/calamine | reads xlsx, xls and ods |
 | `cfb` | 0.16 | MIT | https://crates.io/crates/cfb | opens legacy OLE files (doc, ppt) |

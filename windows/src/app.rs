@@ -46,6 +46,8 @@ enum Msg {
     Tray(resident::TrayCmd),
     /// A decoded picture. The texture is made on the UI thread.
     Picture { id: u64, decoded: picture::Decoded, format: &'static str },
+    /// An animated gif, apng or webp (v0.6).
+    Animation { id: u64, frames: picture::Frames, format: &'static str },
     Archive { id: u64, format: archive::Format, entries: Vec<archive::Entry> },
     /// An entry pulled out of `archive` to look at.
     Preview { file: PathBuf, archive: PathBuf },
@@ -567,6 +569,16 @@ impl App {
                 }
                 let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
                 let found = detect::detect(&head, &ext);
+                // Lottie (v0.6): a json or dotLottie file that is an animation.
+                if let Some(json) = html::lottie_json(&path, &head, &ext) {
+                    let msg = match system::find_tool("lottie_light.min.js") {
+                        Some(player) => Msg::Page { id, path, site: html::Site::Lottie { json, player }, doc: Some("lottie") },
+                        None => Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: Some("Lottie animation, shown as text: lottie_light.min.js isn't next to pry.exe.".into()) },
+                    };
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                    return;
+                }
                 // Documents first: a docx is a zip and an rtf is text underneath.
                 if let Some(doc) = documents::Doc::from(found.name, &ext, &head, &path) {
                     let msg = if doc == documents::Doc::Pdf {
@@ -614,7 +626,11 @@ impl App {
                     Kind::Text => {
                         let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
                     }
-                    Kind::Image => match picture::decode(&path) {
+                    Kind::Image => match picture::decode_animation(&path) {
+                        Some(Ok(frames)) => {
+                            let _ = tx.send(Msg::Animation { id, frames, format: found.name });
+                        }
+                        _ => match picture::decode(&path) {
                         Ok(decoded) => {
                             let _ = tx.send(Msg::Picture { id, decoded, format: found.name });
                         }
@@ -628,6 +644,7 @@ impl App {
                             let banner = Some(format!("{}, shown as hex: {e}.{hint}", found.name));
                             let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
                         }
+                        },
                     },
                     Kind::Binary if archive::Format::from_detected(found.name, &path).is_some() => {
                         let format = archive::Format::from_detected(found.name, &path).unwrap();
@@ -777,6 +794,9 @@ impl App {
                         self.bench = Some(b);
                     }
                     ctx.request_repaint();
+                }
+                Msg::Animation { id, frames, format } if id == self.open_id => {
+                    self.content = Content::Image(picture::View::animated(ctx, frames, format.trim_end_matches(" image").to_string()));
                 }
                 Msg::Picture { id, decoded, format } if id == self.open_id => {
                     self.content = Content::Image(picture::View::new(ctx, decoded, format.trim_end_matches(" image").to_string()));
@@ -1000,6 +1020,7 @@ impl App {
             let zoom_in = pressed(Modifiers::COMMAND, Key::Equals) || pressed(Modifiers::COMMAND, Key::Plus);
             let zoom_out = pressed(Modifiers::COMMAND, Key::Minus);
             let fit = pressed(Modifiers::COMMAND, Key::Num0);
+            let space = pressed(Modifiers::NONE, Key::Space);
             // Like a photo viewer: plain arrows walk the folder.
             let next = pressed(Modifiers::NONE, Key::ArrowRight);
             let prev = pressed(Modifiers::NONE, Key::ArrowLeft);
@@ -1012,6 +1033,9 @@ impl App {
                 }
                 if fit {
                     v.fit();
+                }
+                if let (true, Some(a)) = (space, &mut v.anim) {
+                    a.toggle();
                 }
             }
             if next {
@@ -1259,6 +1283,21 @@ impl App {
                     }
                 }
                 row.gap();
+                // Animations: pause and play; stills: the backdrop.
+                let playing = match &self.content {
+                    Content::Image(v) => v.anim.as_ref().map(|a| a.playing),
+                    _ => None,
+                };
+                if let Some(playing) = playing {
+                    if row.item(ui, "anim-play", if playing { "pause" } else { "play" }, Item::Button { active: !playing, enabled: true }).clicked() {
+                        if let Content::Image(v) = &mut self.content {
+                            if let Some(a) = &mut v.anim {
+                                a.toggle();
+                            }
+                        }
+                    }
+                    return;
+                }
                 row.item(ui, "bg-label", "backdrop", Item::Label);
                 if row.item(ui, "bg", s.backdrop.label(), Item::Button { active: false, enabled: true }).clicked() {
                     self.settings.backdrop = s.backdrop.next();
@@ -1514,7 +1553,7 @@ impl App {
                 _ => ("media", None),
             },
             Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
-            Content::Page(_) => (if self.page_doc.is_some() { "document" } else { "html" }, self.page_doc.map(str::to_string)),
+            Content::Page(_) => (match self.page_doc { Some("lottie") => "animation", Some(_) => "document", None => "html" }, self.page_doc.map(str::to_string)),
             Content::Pdf(v) => ("pdf", Some(format!("{} pages", v.page_count()))),
             Content::Image(v) => ("image", Some(format!("{} x {} {} via {}", v.full[0], v.full[1], v.format, v.via))),
             Content::Archive(v) => ("archive", Some(format!("{}, {} entries", v.format.label(), v.entries.len()))),
@@ -1522,7 +1561,7 @@ impl App {
         };
         let settled = match view {
             "loading" => false,
-            "html" | "document" => self.page_loaded,
+            "html" | "document" | "animation" => self.page_loaded,
             "pdf" => matches!(&self.content, Content::Pdf(v) if v.rendered_any),
             "video" => play_ms.is_some() && video_ms.is_some(),
             "audio" => play_ms.is_some(),
