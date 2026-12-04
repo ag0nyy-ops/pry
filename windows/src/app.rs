@@ -12,6 +12,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::actions::{self, Set, Settings};
 use crate::detect::{self, Kind};
+use crate::html;
 use crate::mpv::Player;
 use crate::viewer::{Mode, Source, Viewer};
 use crate::waveform::Waveform;
@@ -28,6 +29,10 @@ enum Msg {
     Player(Result<Player, String>),
     NoPrestart,
     Neighbour(Option<PathBuf>),
+    /// A page for the HTML viewer. MHTML arrives already parsed.
+    Page { id: u64, path: PathBuf, mhtml: Option<Arc<html::Mhtml>> },
+    /// Something the page's webview reported, tagged with its open id.
+    Html(u64, html::Event),
 }
 
 enum Content {
@@ -35,6 +40,7 @@ enum Content {
     Loading,
     Media,
     View(Viewer),
+    Page(html::View),
 }
 
 pub struct App {
@@ -60,6 +66,14 @@ pub struct App {
     fullscreen: bool,
     /// Loop, speed, zoom and hex width: the bar's quick actions.
     settings: Settings,
+    /// The open file is a page, even while its source or hex is shown.
+    opened_as_page: bool,
+    page_loaded: bool,
+    /// A page waiting for the window to be visible before WebView2 starts:
+    /// starting it earlier blocks the first frames and delays the window.
+    pending_page: Option<(PathBuf, Option<Arc<html::Mhtml>>)>,
+    /// A short note at the right of the bar, e.g. a link that wasn't followed.
+    notice: Option<(String, Instant)>,
     bench: Option<Bench>,
 }
 
@@ -203,6 +217,10 @@ impl App {
             convert_open: false,
             fullscreen: false,
             settings: Settings::default(),
+            opened_as_page: false,
+            page_loaded: false,
+            pending_page: None,
+            notice: None,
             bench: args.bench.then(|| Bench {
                 started,
                 started_ms,
@@ -270,6 +288,10 @@ impl App {
         self.open_id += 1;
         let id = self.open_id;
         self.content = Content::Loading;
+        self.opened_as_page = false;
+        self.page_loaded = false;
+        self.pending_page = None;
+        self.notice = None;
         self.wave = None;
         self.wave_for = None;
         if let Some(p) = &self.player {
@@ -301,6 +323,23 @@ impl App {
                 match found.kind {
                     Kind::Media { .. } => {
                         let _ = tx.send(Msg::Detected { path, id });
+                    }
+                    Kind::Html => {
+                        // MHTML is one file holding the page and its parts;
+                        // parse it here, off the UI thread.
+                        if html::is_mhtml(&head) {
+                            match std::fs::read(&path).ok().and_then(|b| html::Mhtml::parse(&b)) {
+                                Some(m) => {
+                                    let _ = tx.send(Msg::Page { id, path, mhtml: Some(Arc::new(m)) });
+                                }
+                                None => {
+                                    let banner = Some("This MHTML archive couldn't be read, so it's shown as text.".to_string());
+                                    let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner });
+                                }
+                            }
+                        } else {
+                            let _ = tx.send(Msg::Page { id, path, mhtml: None });
+                        }
                     }
                     Kind::Text => {
                         let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
@@ -378,6 +417,11 @@ impl App {
                     }
                 }
                 Msg::Neighbour(Some(p)) => self.open(ctx, p),
+                Msg::Page { id, path, mhtml } if id == self.open_id => {
+                    self.opened_as_page = true;
+                    self.pending_page = Some((path, mhtml));
+                }
+                Msg::Html(id, e) if id == self.open_id => self.page_event(ctx, e),
                 _ => {}
             }
         }
@@ -437,11 +481,87 @@ impl App {
             Content::Media => Set::Media,
             Content::View(v) if v.mode == Mode::Hex => Set::Hex,
             Content::View(_) => Set::Text,
+            Content::Page(_) => Set::Page,
             Content::Empty | Content::Loading => Set::None,
         }
     }
 
+    /// Starts WebView2 for a page. If it can't start, the page shows as text
+    /// with the reason on top.
+    fn show_page(&mut self, ctx: &egui::Context, path: &std::path::Path, mhtml: Option<Arc<html::Mhtml>>) {
+        self.opened_as_page = true;
+        self.page_loaded = false;
+        let (tx, c, id) = (self.tx.clone(), ctx.clone(), self.open_id);
+        let on_event = move |e| {
+            let _ = tx.send(Msg::Html(id, e));
+            c.request_repaint();
+        };
+        match html::View::new(self.hwnd, html::Site::for_file(path, mhtml), on_event) {
+            Ok(v) => self.content = Content::Page(v),
+            Err(e) => {
+                let banner = Some(format!("The HTML viewer couldn't start (WebView2: {e}), so this page is shown as text."));
+                let (tx, ctx, path) = (self.tx.clone(), ctx.clone(), path.to_path_buf());
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner });
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn page_event(&mut self, ctx: &egui::Context, e: html::Event) {
+        use html::Key as K;
+        match e {
+            html::Event::Loaded => {
+                self.page_loaded = true;
+                if let Some(b) = &mut self.bench {
+                    b.marks.push(("page_loaded", win::ms_since_process_start()));
+                }
+            }
+            html::Event::Blocked(url) => self.notice = Some((format!("link not followed: {url}"), Instant::now())),
+            html::Event::Open(path) => self.open(ctx, path),
+            html::Event::Key(k) => match k {
+                K::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                K::Convert => self.convert_open = !self.convert_open,
+                K::Hex => self.toggle_view_mode(ctx),
+                K::Next => self.step_file(1),
+                K::Prev => self.step_file(-1),
+                K::ZoomIn => self.change_zoom(1),
+                K::ZoomOut => self.change_zoom(-1),
+                K::ZoomReset => self.change_zoom(i32::MIN),
+                K::Fullscreen => self.toggle_fullscreen(ctx),
+                K::Escape if self.fullscreen => self.toggle_fullscreen(ctx),
+                K::Escape => {}
+                K::Menu => self.menu(ctx),
+            },
+        }
+    }
+
+    /// Between a page and its markup: `source` and `page` in the bar.
+    fn toggle_page_source(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.path.clone() else { return };
+        match &self.content {
+            Content::Page(_) => {
+                let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
+                    ctx.request_repaint();
+                });
+            }
+            Content::View(_) => self.open(ctx, path),
+            _ => {}
+        }
+    }
+
     fn toggle_view_mode(&mut self, ctx: &egui::Context) {
+        if let (Content::Page(_), Some(path)) = (&self.content, self.path.clone()) {
+            let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner: None });
+                ctx.request_repaint();
+            });
+            return;
+        }
         if let (Content::View(v), Some(path)) = (&self.content, self.path.clone()) {
             let mode = if v.mode == Mode::Hex { Mode::Text } else { Mode::Hex };
             let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
@@ -490,7 +610,7 @@ impl App {
         if pressed(Modifiers::NONE, Key::F10) {
             self.menu(ctx);
         }
-        if matches!(self.action_set(), Set::Text | Set::Hex) {
+        if matches!(self.action_set(), Set::Text | Set::Hex | Set::Page) {
             // Ctrl+= and Ctrl++ (Shift is ignored), plus the numpad keys.
             if pressed(Modifiers::COMMAND, Key::Equals) || pressed(Modifiers::COMMAND, Key::Plus) {
                 self.change_zoom(1);
@@ -635,8 +755,38 @@ impl App {
                 row.gap();
                 self.zoom_stepper(ui, &mut row, &s);
             }
-            Set::Text => self.zoom_stepper(ui, &mut row, &s),
+            Set::Text => {
+                self.zoom_stepper(ui, &mut row, &s);
+                if self.opened_as_page {
+                    row.gap();
+                    if row.item(ui, "page", "page", Item::Button { active: false, enabled: true }).clicked() {
+                        self.toggle_page_source(ui.ctx());
+                    }
+                }
+            }
+            Set::Page => {
+                self.zoom_stepper(ui, &mut row, &s);
+                row.gap();
+                if row.item(ui, "source", "source", Item::Button { active: false, enabled: true }).clicked() {
+                    self.toggle_page_source(ui.ctx());
+                }
+            }
             Set::None => {}
+        }
+        // A note on the right, e.g. a link that wasn't followed. Fades after 4 s.
+        if let Some((text, at)) = &self.notice {
+            if at.elapsed().as_secs_f32() < 4.0 {
+                let font = FontId::proportional(13.0);
+                let max_w = (rect.max.x - row.x - 24.0).max(0.0);
+                let galley = ui.painter().layout(text.clone(), font, Color32::from_gray(150), max_w);
+                let pos = Pos2::new(rect.max.x - 12.0 - galley.size().x, rect.center().y - galley.size().y / 2.0);
+                if galley.rows.len() == 1 {
+                    ui.painter().galley(pos, galley, Color32::from_gray(150));
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            } else {
+                self.notice = None;
+            }
         }
     }
 
@@ -746,9 +896,11 @@ impl App {
                 _ => ("media", None),
             },
             Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
+            Content::Page(_) => ("html", None),
         };
         let settled = match view {
             "loading" => false,
+            "html" => self.page_loaded,
             "video" => play_ms.is_some() && video_ms.is_some(),
             "audio" => play_ms.is_some(),
             "media" => self.player_error.is_some(),
@@ -816,13 +968,26 @@ impl eframe::App for App {
                 v.set_hex_width(self.settings.hex_width);
                 v.ui(ui, content)
             }
+            Content::Page(v) => {
+                v.set_zoom(self.settings.zoom_value() as f64);
+                let ppp = ctx.pixels_per_point();
+                let (x, y) = ((content.min.x * ppp).round() as i32, (content.min.y * ppp).round() as i32);
+                let (w, h) = ((content.width() * ppp).round() as i32, (content.height() * ppp).round() as i32);
+                v.place(x, y, w, h, true);
+            }
         }
         self.give_wid();
+        if self.pending_page.is_some() && win::is_visible(self.hwnd) {
+            if let Some((path, mhtml)) = self.pending_page.take() {
+                self.show_page(&ctx, &path, mhtml);
+            }
+        }
         self.place_video(&ctx, content);
         self.bench_tick(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.content = Content::Empty;
         self.wave = None;
         self.player = None;
     }

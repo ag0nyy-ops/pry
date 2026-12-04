@@ -6,6 +6,7 @@
 mod actions;
 mod app;
 mod detect;
+mod html;
 mod mpv;
 #[cfg_attr(not(test), allow(dead_code))]
 mod safepath;

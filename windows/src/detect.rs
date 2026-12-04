@@ -7,6 +7,8 @@ pub enum Kind {
     /// Audio or video, handed to libmpv. `audio_hint` is only a hint; the
     /// real decision (waveform or video) is made once mpv has the tracks.
     Media { audio_hint: bool },
+    /// A page for the HTML viewer: html, htm, xhtml, svg, mht, mhtml.
+    Html,
     /// Decodes as text.
     Text,
     /// Known binary format that this version can't render yet.
@@ -37,6 +39,9 @@ pub fn detect(head: &[u8], ext: &str) -> Detected {
         return found;
     }
     if looks_like_text(head) {
+        if crate::html::is_page(head, &ext) {
+            return Detected { kind: Kind::Html, name: "page" };
+        }
         return Detected { kind: Kind::Text, name: "text" };
     }
     if let Some(found) = by_extension(&ext) {

@@ -15,6 +15,10 @@ libloading = "0.9"
 memchr = "2"
 raw-window-handle = "0.6"
 winreg = "0.56"
+# The HTML viewer (v0.2). WebView2's loader links statically; the browser
+# itself is the system's Evergreen runtime, started only for HTML files.
+wry = { version = "0.58", default-features = false }
+webview2-com = "0.39"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

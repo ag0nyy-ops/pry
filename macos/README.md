@@ -28,6 +28,25 @@ In the text and hex views, use the arrow keys, Page Up/Down, Home/End and Space 
 - **Text and hex.** The file is memory-mapped (`.mappedIfSafe`) and only the visible rows are drawn. Text lines get a sparse index (every 64th line start) built in the background. A 4 GB binary file opens with 131 MB resident.
 - **Errors.** A file that fails to play shows "Can't play this file." plus its hex dump. VLC reports no decode error, so a file that ends long before its length, or ends without ever showing time or video, counts as failed.
 
+## Spec: matching the Windows build
+
+The Windows build is ahead. These are what macOS needs to match it. The shared specs are in [`docs/`](../docs). This section lists only what's different on a Mac.
+
+### Quick actions
+
+Follow [docs/quick-actions.md](../docs/quick-actions.md). Keys use ⌘ where Windows uses Ctrl: ⌘L loop, ⌘= / ⌘- / ⌘0 zoom. `[` and `]` change speed, as on Windows. VLCKit stands in for mpv: `rate` for speed (0.5 to 2), `repeatMode` or a restart on end for loop.
+
+### HTML viewer (v0.2)
+
+Follow [docs/html-viewer.md](../docs/html-viewer.md), with WKWebView:
+
+- `WKWebpagePreferences.allowsContentJavaScript = false`, plus the same CSP header on every response.
+- A `WKURLSchemeHandler` for a `pry:` scheme answers requests from the page's folder (and MHTML parts). Remote loads are blocked by the CSP. A `WKContentRuleList` that blocks `http(s)` loads is a second layer, which Windows can't add as easily.
+- `WKWebsiteDataStore.nonPersistent()`.
+- `decidePolicyFor navigationAction`: allow only the `pry:` scheme. Anything else is cancelled, and the bar shows `link not followed`.
+- Create the web view only when a page opens, after the window is up (the same rule as `libPryMedia.dylib`).
+- ⌘W, ⌘E, ⌘H, ⌘] / ⌘[ and zoom must still reach pry while the page is first responder. Handle them in `performKeyEquivalent` before the web view sees them.
+
 ## Building
 
 ```sh
