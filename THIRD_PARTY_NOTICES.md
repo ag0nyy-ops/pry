@@ -9,8 +9,8 @@ No third-party binaries are in git. The build scripts download them (`windows/sc
 
 | Component | Platform | License | Can ship? | What's needed |
 | --- | --- | --- | --- | --- |
-| `libmpv-2.dll` (shinchiro build) | Windows | GPL-2.0-or-later | **no** | an LGPL libmpv (mpv `-Dgpl=false`, against an LGPL ffmpeg). Pass it to `fetch-deps.ps1 -MpvUrl`. `check-licenses.ps1` fails until it is LGPL |
-| `ffmpeg.exe`, `ffprobe.exe` (BtbN lgpl) | Windows | LGPL-3.0-or-later | **not yet** | the license is fine; the build has OpenH264 compiled in. Use an ffmpeg built without `--enable-libopenh264` (`fetch-deps.ps1 -FfmpegUrl`, pinned with `-FfmpegSha256`) |
+| `libmpv-2.dll` (mpv `-Dgpl=false`, built by `windows/deps/build.sh`) | Windows | LGPL-3.0-or-later (LGPL mpv + the LGPL-3.0 ffmpeg linked in) | **yes** | ship `MPV-LICENSE.txt`, `MPV-COPYRIGHT.txt` and the LGPL/GPL-3.0 texts, and link the `deps-win64-*` release and `build.sh` as the source |
+| `ffmpeg.exe`, `ffprobe.exe` (built by `windows/deps/build.sh`, no OpenH264) | Windows | LGPL-3.0-or-later | **yes** | ship `FFMPEG-LICENSE.txt` and link the exact source (commit in the zip's `BUILDINFO.txt`) |
 | WebView2 loader (`WebView2LoaderStatic.lib`, SDK 1.0.3800.47) | Windows | BSD-3-Clause style (Microsoft) | **yes** | ship [`windows/licenses/WebView2-SDK-LICENSE.txt`](windows/licenses/WebView2-SDK-LICENSE.txt); don't use Microsoft's name to promote pry |
 | Rust crates in `pry.exe` (249) | Windows | permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unlicense, Unicode-3.0, CC0, bzip2-1.0.6) | **yes** | ship `THIRD-PARTY-LICENSES.txt` from `windows/scripts/third-party-licenses.py` |
 | lottie-web `lottie_light.min.js` 5.12.2 | Windows | MIT | **yes** | `LOTTIE-LICENSE.txt` (fetched next to it) |
@@ -24,20 +24,20 @@ No third-party binaries are in git. The build scripts download them (`windows/sc
 - **`self_cell`** is offered as "Apache-2.0 OR GPL-2.0-only". pry uses it under Apache-2.0.
 - **`libbz2-rs-sys`** is under the bzip2-1.0.6 license (BSD-like). Its text is in the crate licence file.
 - **H.264.** pry encodes H.264 only with Windows' own Media Foundation encoder (`h264_mf`), never OpenH264, so a pry ffmpeg doesn't need OpenH264 at all. `make-samples.ps1` no longer uses it either. Removing it from the ffmpeg build takes away the one encoder whose patent cover (Cisco's) only applies to Cisco's own binaries. It doesn't make H.264 patent-free: ffmpeg's and mpv's built-in H.264 decoders are still in the binaries, as in every open-source player. That part is a patent question, not a license one, and isn't settled here.
-- **LGPL binaries** (ffmpeg, a future LGPL libmpv) are loaded at runtime or run as separate programs, so a user can swap in their own build. A release must include the LGPL text (LGPL-3.0 also needs the GPL-3.0 text it builds on) and a link to the exact source of that build. `fetch-deps.ps1` writes the download URLs to `vendor/SOURCES.txt` for this.
+- **LGPL binaries** (ffmpeg, libmpv) are loaded at runtime or run as separate programs, so a user can swap in their own build. A release must include the LGPL text (LGPL-3.0 also needs the GPL-3.0 text it builds on) and a link to the exact source of that build. `fetch-deps.ps1` writes the download URLs to `vendor/SOURCES.txt` for this.
 
 ## Checking before a release
 
 Windows, from `windows/`:
 
 ```powershell
-./scripts/fetch-deps.ps1 -MpvUrl <lgpl libmpv> -MpvSha256 <hash> -FfmpegUrl <ffmpeg without openh264> -FfmpegSha256 <hash>
+./scripts/fetch-deps.ps1              # the pinned LGPL libmpv and ffmpeg from the deps-win64-* release
 ./scripts/check-licenses.ps1            # must pass: LGPL libmpv, no gpl/nonfree/openh264 ffmpeg
 python scripts/third-party-licenses.py  # writes vendor/THIRD-PARTY-LICENSES.txt, fails on a non-permissive crate
 ```
 
-CI runs both checks on every build: the licence check in warn-only mode (the dev binaries are still the GPL / OpenH264 ones), and the crate check for real.
+CI runs both checks on every Windows build, and either one failing fails the build. The Windows binaries come from `windows/deps/build.sh` (workflow `deps.yml`), published as a `deps-win64-*` prerelease on this repo; that prerelease is build input, not a pry release.
 
-The release zip then carries: `LICENSE`, `TRADEMARK.md`, this file, `THIRD-PARTY-LICENSES.txt`, `WebView2-SDK-LICENSE.txt`, `FFMPEG-LICENSE.txt` plus the LGPL/GPL texts, `LOTTIE-LICENSE.txt`, the libmpv license, and `SOURCES.txt`.
+The release zip then carries: `LICENSE`, `TRADEMARK.md`, this file, `THIRD-PARTY-LICENSES.txt`, `WebView2-SDK-LICENSE.txt`, `FFMPEG-LICENSE.txt` plus the LGPL/GPL texts, `LOTTIE-LICENSE.txt`, `MPV-LICENSE.txt`, `MPV-COPYRIGHT.txt`, and `SOURCES.txt`.
 
 This is a working record for the project, not legal advice.

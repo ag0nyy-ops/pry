@@ -53,19 +53,19 @@ jobs:
       - name: Fetch libmpv and LGPL ffmpeg (not committed; see THIRD_PARTY.md)
         run: ./scripts/fetch-deps.ps1
 
-      # Hosted runners have no GPU and only OpenGL 1.1. Mesa's software
-      # OpenGL (llvmpipe), dropped next to pry.exe, lets the window open.
-      # It is only used here, never shipped.
-      # Release gate in warn mode: the dev binaries (GPL libmpv, ffmpeg with
-      # OpenH264) show up as warnings here; a release runs it without -WarnOnly.
-      - name: License check (warn only)
-        run: ./scripts/check-licenses.ps1 -WarnOnly
+      # Release gate: fails on a GPL libmpv, a gpl/nonfree/OpenH264 ffmpeg or
+      # a missing licence text.
+      - name: License check
+        run: ./scripts/check-licenses.ps1
 
       # Licence texts of every crate in pry.exe; fails on a crate with a
       # licence outside the permissive list in THIRD_PARTY_NOTICES.md.
       - name: Crate licence texts
         run: python scripts/third-party-licenses.py vendor/THIRD-PARTY-LICENSES.txt
 
+      # Hosted runners have no GPU and only OpenGL 1.1. Mesa's software
+      # OpenGL (llvmpipe), dropped next to pry.exe, lets the window open.
+      # It is only used here, never shipped.
       - name: Software OpenGL for the runner
         env:
           GH_TOKEN: ${{ github.token }}

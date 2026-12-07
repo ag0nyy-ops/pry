@@ -9,17 +9,19 @@ No third-party binaries are committed to git. `scripts/fetch-deps.ps1` downloads
 
 | Binary | Version checked | License | Source | How pry uses it |
 | --- | --- | --- | --- | --- |
-| `libmpv-2.dll` | mpv v0.42.0-38-gbcde6b93c, shinchiro build `20261111` | **GPL-2.0-or-later** (built without `-Dgpl=false`; read from the dll's own `mpv-configuration` property) | https://github.com/mpv-player/mpv · build: https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111 | loaded at runtime with `LoadLibrary`, only when a media file opens |
-| `ffmpeg.exe`, `ffprobe.exe` | n9.1 (BtbN `ffmpeg-n9.1-latest-win64-lgpl-9.1.zip`; was n9.0.2-982-g836df4e858 until BtbN dropped the n9.0 builds) | **LGPL-3.0-or-later** (`--enable-version3`, no `--enable-gpl`, no `--enable-nonfree`; libx264/libx265 disabled) | https://ffmpeg.org · build: https://github.com/BtbN/FFmpeg-Builds | separate process, argument array, never a shell string: waveform peaks, and the converter (v0.3) |
+| `libmpv-2.dll` | mpv v0.42.0, built by `deps/build.sh` (release `deps-win64-2026.12.07`) | **LGPL-3.0-or-later** (mpv `-Dgpl=false`, so mpv itself is LGPL-2.1-or-later; it statically links the LGPL-3.0 ffmpeg below, which makes the dll as a whole LGPL-3.0) | https://github.com/mpv-player/mpv · build: [`deps/build.sh`](deps/build.sh) | loaded at runtime with `LoadLibrary`, only when a media file opens |
+| `ffmpeg.exe`, `ffprobe.exe` | n9.1, built by `deps/build.sh` (same release) | **LGPL-3.0-or-later** (`--enable-version3`, no `--enable-gpl`, no `--enable-nonfree`, no OpenH264) | https://ffmpeg.org · build: [`deps/build.sh`](deps/build.sh) | separate process, argument array, never a shell string: waveform peaks, and the converter (v0.3) |
 
-`fetch-deps.ps1` prints the SHA-256 of each download. The values from the last fetch:
+Both are built in GitHub Actions (`.github/workflows/deps.yml`) inside BtbN's `win64-lgpl` build image, pinned by digest, and published as the prerelease `deps-win64-2026.12.07` on this repo. That release is build input, not a pry release. `fetch-deps.ps1` pins both downloads:
 
 ```
-273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452  mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
-2426cf761616fa4178200dcaea3431a1dddef2b33afbf4d792c4ec376ee6790f  ffmpeg-n9.0-latest-win64-lgpl-9.0.zip (no longer published)
+1f38db96fb3dbb5fe1dc43a80b6e7890ba2488c57a259c6b38f333e9e798cc1e  libmpv-lgpl-win64.zip
+6569f4e044939d58d0480ce9c4936940b000a99f5d462f9dfabc7f8233bc0054  ffmpeg-lgpl-win64.zip
 ```
 
-BtbN's `latest` tag is rebuilt daily, so the ffmpeg hash changes, and it only keeps the current ffmpeg branch, so the asset name moves too (n9.0 disappeared in late November 2026). Pin a dated `autobuild-*` tag before a release.
+Each zip carries a `BUILDINFO.txt` with the exact mpv and ffmpeg commits, the build image digest and the ffmpeg configure line. To rebuild, change `deps/TAG` (and `build.sh` if needed) on `main`; the workflow publishes the new prerelease, then update the tag and hashes in `fetch-deps.ps1`.
+
+This libmpv is leaner than the shinchiro build pry used before: no Lua, JavaScript, libarchive, Blu-ray/DVD, rubberband or libavdevice. pry drives mpv through its API and needs none of those.
 
 ## Linked into pry.exe (HTML viewer, v0.2)
 
@@ -51,9 +53,9 @@ The summary for both platforms is in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PART
 
 - **WebView2 loader: cleared.** The `WebView2LoaderStatic.lib` inside `webview2-com-sys` 0.39.1 is byte-for-byte the one in the Microsoft.Web.WebView2 1.0.3800.47 NuGet package, whose `LICENSE.txt` is a BSD-3-Clause style license: redistribution in binary form is allowed if the notice travels with it, and Microsoft's name can't be used to promote pry. The text is in `licenses/WebView2-SDK-LICENSE.txt`; put it in the release zip. If `webview2-com-sys` is updated, re-check which SDK it carries.
 
-- **libmpv is GPL in this build.** pry's source can stay MIT (MIT code may be combined with GPL code), but a release zip that includes this `libmpv-2.dll` is a GPL distribution: it must ship the GPL text, and it must provide, or offer in writing, the complete corresponding source for libmpv and every library linked into it. The clean fix is an LGPL libmpv: build mpv with `-Dgpl=false` against an LGPL ffmpeg, then fetch it with `fetch-deps.ps1 -MpvUrl ... -MpvSha256 ...`. That build doesn't exist yet. `scripts/check-licenses.ps1` fails on a GPL libmpv (it reads mpv's embedded configuration for `gpl=false`), so a release can't go out with this dll by accident.
+- **libmpv: cleared.** The dll is mpv built with `-Dgpl=false` (`deps/build.sh`), linked against the LGPL ffmpeg below and nothing GPL. Because that ffmpeg is LGPL-3.0, the dll is distributed under LGPL-3.0-or-later. It's loaded at runtime, so a user can drop in their own build. A release ships `MPV-LICENSE.txt` and `MPV-COPYRIGHT.txt` (fetched next to it) and links to the deps release and `deps/build.sh` as the source. `scripts/check-licenses.ps1` still fails on a GPL libmpv (it reads mpv's embedded configuration for `gpl=false`).
 - **ffmpeg is LGPL-3.0 here**, not LGPL-2.1, because the build enables opencore-amr (Apache-2.0), which forces version 3. pry runs it as a separate program, which is the simplest way to stay clear of linking questions. A release must include the LGPL text, link to the exact source, and note that users may swap the exe.
-- **OpenH264: decided, drop it.** It is compiled into BtbN's ffmpeg from source, and Cisco's patent license covers only Cisco's own prebuilt binary. pry never needs it: the converter encodes H.264 with Windows' own Media Foundation encoder (`h264_mf`), and `make-samples.ps1` now does too (falling back to MPEG-4 video when `h264_mf` isn't there). A release uses an ffmpeg built without `--enable-libopenh264` (`fetch-deps.ps1 -FfmpegUrl ... -FfmpegSha256 ...`); `check-licenses.ps1` fails on one that has it. ffmpeg's own H.264 *decoder* stays, as in every open-source player; that is a patent question, not a license one, and isn't settled by this.
+- **OpenH264: cleared, dropped.** `deps/build.sh` removes `--enable-libopenh264` from the configure line and refuses to build if it's still there. pry never needed it: the converter encodes H.264 with Windows' own Media Foundation encoder (`h264_mf`), and `make-samples.ps1` does too (falling back to MPEG-4 video when `h264_mf` isn't there). `check-licenses.ps1` fails on an ffmpeg that has it. ffmpeg's own H.264 *decoder* stays, as in every open-source player; that is a patent question, not a license one, and isn't settled by this.
 - **unrar: not used, cleared.** Its license isn't open source (it forbids using the code to recreate the RAR compression algorithm). Since v0.4, RAR, cab and iso are read through Windows' own `tar.exe` (bsdtar, libarchive's own RAR reader, BSD-2-Clause), extract only. pry ships none of it. If unrar is ever added, it will be an optional, separately downloaded component, and flagged before any release.
 - **MIDI**: the libmpv build has no software synth, so `.mid` plays nothing (see the README format table). Adding a soundfont means picking one with a license that allows redistribution.
 

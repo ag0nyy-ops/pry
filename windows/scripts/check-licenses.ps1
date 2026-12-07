@@ -2,9 +2,9 @@
 #
 # Release gate for the third-party binaries in windows/vendor/.
 # Fails (exit 1) when a binary would make a release zip something pry can't
-# ship as-is. With -WarnOnly it prints the same findings as CI warnings and
-# exits 0, so the everyday build keeps working while the dev binaries are
-# still the GPL / OpenH264 ones. See THIRD_PARTY.md, "License notes".
+# ship as-is. CI runs it on every build. -WarnOnly prints the same findings as
+# warnings and exits 0, for trying other binaries locally. See THIRD_PARTY.md,
+# "License notes".
 #
 #   libmpv-2.dll   must be an LGPL build (mpv configured with -Dgpl=false)
 #   ffmpeg.exe     must not be --enable-gpl, --enable-nonfree, or carry
@@ -52,7 +52,7 @@ foreach ($exe in "ffmpeg.exe", "ffprobe.exe") {
 }
 
 # Texts the release zip must carry next to the binaries.
-foreach ($f in "FFMPEG-LICENSE.txt", "LOTTIE-LICENSE.txt", "SOURCES.txt") {
+foreach ($f in "FFMPEG-LICENSE.txt", "MPV-LICENSE.txt", "LOTTIE-LICENSE.txt", "SOURCES.txt") {
     if (-not (Test-Path (Join-Path $vendor $f))) { Problem "vendor\$f is missing; run fetch-deps.ps1" }
 }
 
