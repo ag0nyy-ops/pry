@@ -77,20 +77,25 @@ public final class LineIndex: @unchecked Sendable {
 public enum Hex {
     public static let bytesPerRow = 16
 
-    public static func rowCount(_ size: Int) -> Int { (size + bytesPerRow - 1) / bytesPerRow }
+    public static func rowCount(_ size: Int, width: Int = bytesPerRow) -> Int { (size + width - 1) / width }
 
-    public static func row(_ i: Int, in data: Data) -> String {
-        let start = i * bytesPerRow
-        let end = min(data.count, start + bytesPerRow)
+    /// Characters in a full row: offset, hex bytes with an extra space every 8, ASCII.
+    public static func rowLength(width: Int = bytesPerRow) -> Int { 10 + 2 + width * 3 + (width - 1) / 8 + 1 + width }
+
+    public static func row(_ i: Int, in data: Data, width: Int = bytesPerRow) -> String {
+        let start = i * width
+        let end = min(data.count, start + width)
         guard start < end else { return "" }
         let bytes = data[data.startIndex + start ..< data.startIndex + end]
         var hex = "", ascii = ""
         for (k, b) in bytes.enumerated() {
             hex += String(format: "%02x ", b)
-            if k == 7 { hex += " " }
+            if (k + 1) % 8 == 0 && k + 1 < width { hex += " " }
             ascii.append(b >= 0x20 && b < 0x7F ? Character(UnicodeScalar(b)) : ".")
         }
-        let pad = String(repeating: " ", count: (bytesPerRow - bytes.count) * 3 + (bytes.count <= 8 ? 1 : 0))
+        // Gaps a full row has that this one didn't reach.
+        let groupGaps = (width - 1) / 8 - min(bytes.count / 8, (width - 1) / 8)
+        let pad = String(repeating: " ", count: (width - bytes.count) * 3 + groupGaps)
         return String(format: "%010llx  ", UInt64(start)) + hex + pad + " " + ascii
     }
 }

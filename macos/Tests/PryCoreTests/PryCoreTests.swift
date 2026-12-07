@@ -108,4 +108,72 @@ final class LineIndexTests: XCTestCase {
         XCTAssertTrue(Hex.row(0, in: d).hasPrefix("0000000000  48 65 6c 6c 6f 2c 20 70  72 79 21"))
         XCTAssertTrue(Hex.row(0, in: d).hasSuffix("Hello, pry!"))
     }
+
+    func testHexWidths() {
+        let d = Data((0..<40).map { UInt8($0 + 0x41) })
+        XCTAssertEqual(Hex.rowCount(d.count, width: 8), 5)
+        XCTAssertEqual(Hex.rowCount(d.count, width: 32), 2)
+        for w in QuickActions.hexWidths {
+            // Every full row has the same length, and the ASCII column starts at the same place in a short row.
+            XCTAssertEqual(Hex.row(0, in: d, width: w).count, Hex.rowLength(width: w))
+            let last = Hex.row(Hex.rowCount(d.count, width: w) - 1, in: d, width: w)
+            let asciiStart = Hex.rowLength(width: w) - w
+            XCTAssertEqual(last.dropFirst(asciiStart - 1).first, " ")
+        }
+        XCTAssertTrue(Hex.row(1, in: d, width: 8).hasPrefix("0000000008  49 4a 4b 4c 4d 4e 4f 50  IJKLMNOP"))
+        XCTAssertTrue(Hex.row(0, in: d, width: 32).contains("48  49"))   // gap after every 8 bytes
+        XCTAssertEqual(Hex.row(0, in: d, width: 16), Hex.row(0, in: d))
+    }
+}
+
+final class QuickActionsTests: XCTestCase {
+    func testDefaultsAreNeutral() {
+        let q = QuickActions()
+        XCTAssertEqual(q.speedValue, 1)
+        XCTAssertEqual(q.zoomValue, 1)
+        XCTAssertEqual(q.hexWidth, 16)
+        XCTAssertFalse(q.looping)
+        XCTAssertTrue(QuickActions.hexWidths.contains(QuickActions.hexWidthDefault))
+    }
+
+    func testSpeedStepsStopAtHalfAndDouble() {
+        var q = QuickActions()
+        XCTAssertTrue(q.stepSpeed(-1))
+        XCTAssertEqual(q.speedValue, 0.75)
+        XCTAssertTrue(q.stepSpeed(-1))
+        XCTAssertFalse(q.stepSpeed(-1))
+        XCTAssertFalse(q.canSlowDown)
+        XCTAssertEqual(q.speedValue, 0.5)
+        for _ in 0..<20 { q.stepSpeed(1) }
+        XCTAssertEqual(q.speedValue, 2)
+        XCTAssertFalse(q.canSpeedUp)
+        XCTAssertTrue(q.resetSpeed())
+        XCTAssertFalse(q.resetSpeed())
+        XCTAssertEqual(q.speedValue, 1)
+    }
+
+    func testZoomStepsAndResets() {
+        var q = QuickActions()
+        XCTAssertTrue(q.stepZoom(1))
+        XCTAssertEqual(QuickActions.zoomLabel(q.zoomValue), "110%")
+        for _ in 0..<20 { q.stepZoom(-1) }
+        XCTAssertEqual(QuickActions.zoomLabel(q.zoomValue), "70%")
+        XCTAssertFalse(q.canZoomOut)
+        XCTAssertTrue(q.resetZoom())
+        XCTAssertEqual(QuickActions.zoomLabel(q.zoomValue), "100%")
+    }
+
+    func testLabels() {
+        XCTAssertEqual(QuickActions.speedLabel(1), "1x")
+        XCTAssertEqual(QuickActions.speedLabel(0.75), "0.75x")
+        XCTAssertEqual(QuickActions.speedLabel(1.5), "1.5x")
+        XCTAssertEqual(QuickActions.speedLabel(2), "2x")
+        XCTAssertEqual(QuickActions.zoomLabel(1.25), "125%")
+    }
+
+    func testHexTopKeepsTheSameByte() {
+        // Row 10 at 16 bytes starts at byte 160: row 20 at 8, row 5 at 32.
+        XCTAssertEqual(QuickActions.hexTop(10, from: 16, to: 8), 20)
+        XCTAssertEqual(QuickActions.hexTop(10, from: 16, to: 32), 5)
+    }
 }

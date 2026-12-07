@@ -11,22 +11,57 @@ final class RowsView: NSView {
     private var rowCount = 0
     private var top = 0.0          // first visible row, fractional for smooth scrolling
     private var left: CGFloat = 0  // horizontal offset
-    private var contentWidth: CGFloat = 0
+    private var contentChars = 0   // widest row, in characters
+    private let hex: Bool
+    var isHex: Bool { hex }
+    private var hexWidth: Int
     private var anchor: Int?, cursor: Int?   // row selection
     private let scroller = NSScroller()
 
-    private let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-    private lazy var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(white: 0.9, alpha: 1)]
-    private lazy var rowH = ceil(font.ascender - font.descender + font.leading) + 2
-    private lazy var charW = ("0" as NSString).size(withAttributes: [.font: font]).width
+    static let fontSize: CGFloat = 12
+    private var attrs: [NSAttributedString.Key: Any] = [:]
+    private var rowH: CGFloat = 0
+    private var charW: CGFloat = 0
     private let pad: CGFloat = 4
+    private var contentWidth: CGFloat { CGFloat(contentChars) * charW + 2 * pad }
+
+    /// Quick action zoom, a factor on the 12 pt font. Rows, row height and selection scale; the bar doesn't.
+    var zoom: CGFloat = 1 {
+        didSet {
+            guard zoom != oldValue else { return }
+            left *= zoom / oldValue
+            applyFont()
+            clampAndRefresh()
+        }
+    }
+
+    private func applyFont() {
+        let font = NSFont.monospacedSystemFont(ofSize: Self.fontSize * zoom, weight: .regular)
+        attrs = [.font: font, .foregroundColor: NSColor(white: 0.9, alpha: 1)]
+        rowH = ceil(font.ascender - font.descender + font.leading) + 2
+        charW = ("0" as NSString).size(withAttributes: [.font: font]).width
+    }
+
+    /// Quick action bytes per hex row. Keeps the byte at the top of the view in place.
+    func setHexWidth(_ w: Int) {
+        guard hex, w != hexWidth else { return }
+        top = QuickActions.hexTop(top, from: hexWidth, to: w)
+        anchor = nil; cursor = nil
+        hexWidth = w
+        if !data.isEmpty { contentChars = Hex.rowLength(width: w) }
+        grow()
+    }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    init(url: URL, hex: Bool) {
+    init(url: URL, hex: Bool, zoom: CGFloat = 1, hexWidth: Int = Hex.bytesPerRow) {
+        self.hex = hex
+        self.hexWidth = hexWidth
+        self.zoom = zoom
         super.init(frame: .zero)
+        applyFont()
         scroller.scrollerStyle = .overlay
         scroller.knobStyle = .light
         scroller.target = self
@@ -43,7 +78,7 @@ final class RowsView: NSView {
                 return
             }
             if hex {
-                DispatchQueue.main.async { self?.ready(d, nil, width: 10 + 2 + 16 * 3 + 2 + 16) }
+                DispatchQueue.main.async { guard let self else { return }; self.ready(d, nil, width: Hex.rowLength(width: self.hexWidth)) }
                 return
             }
             let idx = LineIndex(data: d)
@@ -67,18 +102,18 @@ final class RowsView: NSView {
     private func ready(_ d: Data, _ idx: LineIndex?, width: Int) {
         data = d
         lines = idx
-        contentWidth = CGFloat(width) * charW + 2 * pad
+        contentChars = width
         grow()
         // Rows are drawn when this run loop pass ends.
         DispatchQueue.main.async { Bench.mark("rows_ms"); Bench.finish() }
     }
 
     private func grow() {
-        rowCount = lines?.lineCount ?? Hex.rowCount(data.count)
+        rowCount = lines?.lineCount ?? Hex.rowCount(data.count, width: hexWidth)
         clampAndRefresh()
     }
 
-    private func text(row: Int) -> String { lines?.line(row) ?? Hex.row(row, in: data) }
+    private func text(row: Int) -> String { lines?.line(row) ?? Hex.row(row, in: data, width: hexWidth) }
 
     // MARK: geometry
 
@@ -157,6 +192,15 @@ final class RowsView: NSView {
         default: return super.keyDown(with: e)
         }
         clampAndRefresh()
+    }
+
+    /// ⌘= zooms in like ⌘+ (the menu shows ⌘+, which needs Shift on most layouts).
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, e.charactersIgnoringModifiers == "=" {
+            Viewer.shared.stepZoom(1)
+            return true
+        }
+        return super.performKeyEquivalent(with: e)
     }
 
     // MARK: selection and copy

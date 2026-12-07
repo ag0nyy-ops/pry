@@ -7,6 +7,8 @@ import AppKit
 /// What the media view needs from the app.
 @objc(PryMediaHost) public protocol MediaHost: AnyObject {
     var loop: Bool { get }
+    /// Playback speed to start at (1 = normal). Read once when a file opens.
+    var rate: Float { get }
     func mediaFailed()
     var benchOn: Bool { get }
     func benchMark(_ key: String)
@@ -22,5 +24,7 @@ import AppKit
     func togglePlay()
     func jump(_ seconds: Int32)
     func volume(_ delta: Int32)
+    /// Playback speed, 0.5 to 2. VLC keeps the pitch (its audio time-stretch is on by default).
+    func setRate(_ rate: Float)
     func stop()
 }

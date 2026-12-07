@@ -304,6 +304,11 @@ impl Player {
         self.state.lock().unwrap().looping = on;
     }
 
+    /// Playback speed. mpv keeps it across files, like `loop-file`.
+    pub fn set_speed(&self, speed: f64) {
+        self.set("speed", &crate::actions::speed_arg(speed));
+    }
+
     pub fn stop(&self) {
         *self.current.lock().unwrap() = None;
         let _ = self.command(&["stop"]);
