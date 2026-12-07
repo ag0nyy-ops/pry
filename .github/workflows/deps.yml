@@ -1,17 +1,16 @@
 # pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
 #
 # Builds the LGPL libmpv and the ffmpeg without OpenH264 that a Windows
-# release ships (windows/deps/build.sh). A branch push only builds and keeps
-# the zips as a workflow artifact. Pushing a tag named deps-* also publishes
-# them as a prerelease with that tag, which fetch-deps.ps1 downloads.
+# release ships (windows/deps/build.sh) and keeps the zips as a workflow
+# artifact. When the build passes and no release named in windows/deps/TAG
+# exists yet, it publishes them as a prerelease with that tag, which
+# fetch-deps.ps1 downloads. To publish a new build, change TAG.
 # These prereleases only hold build dependencies, never a pry release.
 name: deps
 
 on:
   push:
-    branches-ignore: [main]
     paths: ["windows/deps/**", ".github/workflows/deps.yml"]
-    tags: ["deps-*"]
   workflow_dispatch:
 
 permissions:
@@ -54,21 +53,36 @@ jobs:
             work/out/libmpv-imports.txt
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/deps-')
     needs: build
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/licence-blockers'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+
+      - name: Skip if this tag is already published
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(tr -d '[:space:]' < windows/deps/TAG)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.tag.outputs.exists != 'true'
+        uses: actions/download-artifact@v4
         with:
           name: deps-win64
           path: out
 
       - name: Publish the prerelease
+        if: steps.tag.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           {
             echo "Build dependencies for pry's Windows release, made by windows/deps/build.sh. Not a pry release."
@@ -81,6 +95,6 @@ jobs:
             cat out/SHA256SUMS.txt
             echo '```'
           } > notes.md
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
             --title "$TAG (Windows build dependencies)" --notes-file notes.md \
             out/libmpv-lgpl-win64.zip out/ffmpeg-lgpl-win64.zip out/SHA256SUMS.txt
