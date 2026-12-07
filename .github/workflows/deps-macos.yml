@@ -46,7 +46,7 @@ jobs:
             work/out/*.zip
             work/out/SHA256SUMS.txt
             work/out/vlc-modules.txt
-            work/out/compileAndBuildVLCKit.sh
+            work/out/vlckit-build-script.sh
 
   publish:
     needs: build
