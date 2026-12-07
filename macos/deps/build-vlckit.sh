@@ -11,7 +11,7 @@
 # still compiles in the stream output modules (stream_out_*), which VideoLAN
 # keeps under the GPL, and the dmxmus demuxer (GPL-2.0-or-later). pry never
 # uses either. This is the same build as VideoLAN's, with those modules added
-# to VLC's module removal list for macOS.
+# to the list of modules VLCKit's build script deletes before linking.
 set -euo pipefail
 
 # VLCKit 3.7.3 as VideoLAN packaged it: VLCKit-3.7.3-319ed2c0-79128878.tar.xz
@@ -22,7 +22,9 @@ VLCKIT_COMMIT="${VLCKIT_COMMIT:-319ed2c0}"
 LIBVLC_COMMIT="${LIBVLC_COMMIT:-79128878}"
 WORK="${WORK:-$PWD/work}"
 OUT="$WORK/out"
-REMOVE=("stream_out_*" dmxmus)
+# Matched the way VLCKit 3 matches its own list: any plugin file whose name
+# contains the word, so stream_out_ covers every libstream_out_*_plugin.a.
+REMOVE=(stream_out_ dmxmus)
 
 rm -rf "$WORK/vlckit" "$OUT"
 mkdir -p "$WORK" "$OUT"
@@ -60,16 +62,16 @@ if [ ${#patches[@]} -gt 0 ]; then
 fi
 libvlc_commit="$(git rev-parse HEAD)"
 
-conf=extras/package/apple/build.conf
-grep -q 'VLC_MODULE_REMOVAL_LIST_MACOSX' "$conf" || { echo "$conf has no macOS removal list" >&2; exit 1; }
-{
-  echo
-  echo "# pry: drop the modules that stay under the GPL (stream output, dmxmus)."
-  printf 'VLC_MODULE_REMOVAL_LIST_MACOSX+=('; printf ' "%s"' "${REMOVE[@]}"; echo ' )'
-} >> "$conf"
-tail -3 "$conf"
-
 cd "$WORK/vlckit"
+# VLCKit 3's script ignores VLC's build.conf and deletes the plugins on its own
+# list ("Removing unneeded modules") before it writes the static module list.
+# Add the GPL modules to that list.
+perl -0pi -e 's/(\n(\s*)blacklist="\n)/$1'"$(printf '$2%s\\n' "${REMOVE[@]}")"'/' "$script"
+for m in "${REMOVE[@]}"; do
+  grep -qE "^[[:space:]]*$m\$" "$script" || { echo "couldn't add $m to the removal list in $script" >&2; exit 1; }
+done
+grep -n -A3 '^[[:space:]]*blacklist="$' "$script"
+
 # Release is the default in VLCKit 3 (-d would make a debug build).
 ./"$script" -n -x -a aarch64
 
@@ -78,17 +80,23 @@ fw_dir="$(find "$WORK/vlckit" -path '*macOS*' -name 'VLCKit.xcframework' -type d
 [ -n "$fw_dir" ] || { echo "no VLCKit.xcframework was built" >&2; exit 1; }
 bin="$(find "$fw_dir" -path '*VLCKit.framework*' -type f -name VLCKit | head -1)"
 
-# Every static module is registered by a vlc_entry__<name> symbol in the
-# static module list VLC's apple build generates and links in. Fail if any
-# GPL module is still on it, or still has a symbol in the binary.
-find "$WORK/vlckit/libvlc/vlc" -path '*static-lib*' -name 'static-module-list.c' -print0 \
-  | xargs -0 cat | grep -o 'vlc_entry__[A-Za-z0-9_]*' | sed 's/^vlc_entry__//' | sort -u > "$OUT/vlc-modules.txt"
-echo "$(wc -l < "$OUT/vlc-modules.txt") modules"
-[ -s "$OUT/vlc-modules.txt" ] || { echo "found no static module list" >&2; exit 1; }
-if grep -E '^(stream_out_|dmxmus)' "$OUT/vlc-modules.txt"; then
+# The static module list VLCKit generates (one vlc_entry__<name> per module
+# linked into the framework) must not name a GPL module, no GPL plugin
+# library may be left in the libvlc install, and the binary must not carry
+# their entry points.
+hdr="$(find "$WORK/vlckit/Resources" -name 'vlc-plugins-MacOSX*.h' | head -1)"
+[ -n "$hdr" ] || hdr="$(find "$WORK/vlckit/Resources" -name 'vlc-plugins-*.h' | head -1)"
+[ -n "$hdr" ] || { echo "found no generated module list" >&2; exit 1; }
+{ grep -o 'vlc_entry__[A-Za-z0-9_]*' "$hdr" || true; } | sed 's/^vlc_entry__//' | sort -u > "$OUT/vlc-modules.txt"
+echo "$(wc -l < "$OUT/vlc-modules.txt" | tr -d ' ') modules in $hdr"
+[ -s "$OUT/vlc-modules.txt" ] || { echo "the module list in $hdr is empty" >&2; exit 1; }
+gpl='stream_out|dmxmus'
+if grep -E "^($gpl)" "$OUT/vlc-modules.txt"; then
   echo "GPL modules are still on the module list" >&2; exit 1
 fi
-if nm "$bin" 2>/dev/null | grep -E 'vlc_entry__(stream_out_|dmxmus)'; then
+left="$(find "$WORK/vlckit/libvlc/vlc" -path '*install-*' -name 'lib*_plugin.a' | grep -E "lib($gpl)" || true)"
+[ -z "$left" ] || { echo "$left"; echo "GPL plugin libraries are still in the libvlc install" >&2; exit 1; }
+if [ -n "$bin" ] && { nm "$bin" 2>/dev/null || true; } | grep -E "vlc_entry__($gpl)"; then
   echo "GPL modules are still in the framework binary" >&2; exit 1
 fi
 
