@@ -1,0 +1,49 @@
+# pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+name: macos
+
+on:
+  push:
+    branches: [main]
+    paths: ["macos/**", ".github/workflows/macos.yml"]
+  pull_request:
+    paths: ["macos/**", ".github/workflows/macos.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-bench:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@v4
+
+      # VLCKit download and LGPL ffmpeg build, keyed on the pinned versions in the script.
+      - uses: actions/cache@v4
+        with:
+          path: macos/Vendor
+          key: vendor-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('macos/scripts/fetch-deps.sh') }}
+
+      - name: Fetch third-party binaries (not in git)
+        run: scripts/fetch-deps.sh
+
+      - name: Sample files
+        run: |
+          brew install ffmpeg
+          scripts/make-samples.sh
+          scripts/fetch-samples.sh
+
+      - name: Tests (type detection, peaks, line index)
+        run: swift test
+
+      - name: Build pry.app
+        run: scripts/bundle.sh
+
+      - name: Open every sample
+        run: scripts/check-formats.py
+
+      - name: Bench (flags regressions as warnings)
+        run: scripts/bench.py
