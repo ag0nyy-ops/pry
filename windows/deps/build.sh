@@ -26,7 +26,9 @@ mkdir -p prefix out
 # The image's configure line enables OpenH264, whose patent licence only
 # covers Cisco's own binaries. pry encodes H.264 with Media Foundation
 # (h264_mf), so it goes. Refuse anything GPL or nonfree outright.
-FF_CONFIGURE="$(sed -e 's/--enable-libopenh264//g' <<<"$FF_CONFIGURE")"
+# soxr is dropped too: it needs OpenMP (libgomp), which a DLL can't link in
+# statically here, and both pry and mpv use swresample's own resampler.
+FF_CONFIGURE="$(sed -e 's/--enable-libopenh264//g' -e 's/--enable-libsoxr//g' <<<"$FF_CONFIGURE")"
 for bad in --enable-gpl --enable-nonfree openh264; do
     if grep -q -- "$bad" <<<"$FF_CONFIGURE"; then echo "configure line has $bad"; exit 1; fi
 done
