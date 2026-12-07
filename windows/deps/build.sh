@@ -45,7 +45,8 @@ make install
 cd "$WORK"
 
 # --- libmpv ------------------------------------------------------------------
-# -Dgpl=false makes meson refuse any GPL-only part. The optional features
+# -Dgpl=false makes meson refuse any GPL-only part. libavdevice is off (it
+# drags in OpenAL, whose GUIDs clash with mpv's WASAPI code). The optional features
 # pry doesn't use are switched off so nothing pulls in a library by accident.
 git clone --depth 1 --branch "$MPV_TAG" https://github.com/mpv-player/mpv.git mpv
 cd mpv
@@ -58,7 +59,7 @@ meson setup build --cross-file=/cross.meson --prefix="$WORK/mpv-prefix" \
     -Drubberband=disabled -Dvapoursynth=disabled -Duchardet=disabled -Dzimg=disabled \
     -Dlibarchive=disabled -Dlibbluray=disabled -Ddvdnav=disabled -Dcdda=disabled -Ddvbin=disabled \
     -Dlibcurl=disabled -Dsdl2-audio=disabled -Dsdl2-video=disabled -Dsdl2-gamepad=disabled \
-    -Dopenal=disabled -Djpeg=disabled -Dcaca=disabled -Dsixel=disabled -Dsubrandr=disabled \
+    -Dlibavdevice=disabled -Dopenal=disabled -Djpeg=disabled -Dcaca=disabled -Dsixel=disabled -Dsubrandr=disabled \
     -Dd3d11=enabled -Dd3d-hwaccel=enabled -Dwasapi=enabled -Dshaderc=enabled -Dspirv-cross=enabled \
     -Dvulkan=enabled -Dlcms2=enabled -Dzlib=enabled -Dwin32-threads=enabled \
     -Dhtml-build=disabled -Dmanpage-build=disabled -Dpdf-build=disabled \
