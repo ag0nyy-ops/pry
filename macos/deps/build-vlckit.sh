@@ -27,9 +27,9 @@ REMOVE=("stream_out_*" dmxmus)
 rm -rf "$WORK/vlckit" "$OUT"
 mkdir -p "$WORK" "$OUT"
 
-git clone --branch 3.x --single-branch https://code.videolan.org/videolan/VLCKit.git "$WORK/vlckit"
+git clone https://code.videolan.org/videolan/VLCKit.git "$WORK/vlckit"
 cd "$WORK/vlckit"
-git checkout --detach "$VLCKIT_COMMIT"
+git checkout --detach "$VLCKIT_COMMIT" || { git branch -r; git tag | tail -20; exit 1; }
 vlckit_commit="$(git rev-parse HEAD)"
 
 # The libvlc commit VLCKit is tested against, and the branch it lives on, are
