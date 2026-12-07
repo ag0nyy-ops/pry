@@ -38,7 +38,8 @@ script="$(grep -l '^TESTEDHASH=' ./*.sh 2>/dev/null | head -1 || true)"
 [ -n "$script" ] || { ls -la; echo "no VLCKit build script with TESTEDHASH found" >&2; exit 1; }
 script="${script#./}"
 echo "build script: $script"
-cp "$script" "$OUT/vlckit-build-script.sh"   # kept with the build log, to see what a failed run did
+cp "$script" "$OUT/vlckit-build-script.sh"
+echo "::group::$script"; cat -n "$script"; echo "::endgroup::"   # kept with the build log, to see what a failed run did
 hash="$(sed -n 's/^TESTEDHASH="\([0-9a-f]*\)".*/\1/p' "$script")"
 branch="$(sed -n 's/.*videolan\/vlc\.git --branch \([^ ]*\).*/\1/p' "$script" | head -1)"
 [ -n "$hash" ] && [ -n "$branch" ] || { echo "can't find the tested libvlc commit in $script" >&2; exit 1; }
@@ -69,7 +70,8 @@ grep -q 'VLC_MODULE_REMOVAL_LIST_MACOSX' "$conf" || { echo "$conf has no macOS r
 tail -3 "$conf"
 
 cd "$WORK/vlckit"
-./"$script" -n -r -x -a aarch64
+# Release is the default in VLCKit 3 (-d would make a debug build).
+./"$script" -n -x -a aarch64
 
 fw_dir="$(find "$WORK/vlckit" -path '*macOS*' -name 'VLCKit.xcframework' -type d | head -1)"
 [ -n "$fw_dir" ] || fw_dir="$(find "$WORK/vlckit" -name 'VLCKit.xcframework' -type d | head -1)"
