@@ -14,7 +14,12 @@
 # to VLC's module removal list for macOS.
 set -euo pipefail
 
+# VLCKit 3.7.3 as VideoLAN packaged it: VLCKit-3.7.3-319ed2c0-79128878.tar.xz
+# names the VLCKit commit (319ed2c0) and the libvlc commit (79128878). The
+# 3.7.3 git tag doesn't point at a commit, so the build checks out the commit.
 VLCKIT_TAG="${VLCKIT_TAG:-3.7.3}"
+VLCKIT_COMMIT="${VLCKIT_COMMIT:-319ed2c0}"
+LIBVLC_COMMIT="${LIBVLC_COMMIT:-79128878}"
 WORK="${WORK:-$PWD/work}"
 OUT="$WORK/out"
 REMOVE=("stream_out_*" dmxmus)
@@ -22,8 +27,9 @@ REMOVE=("stream_out_*" dmxmus)
 rm -rf "$WORK/vlckit" "$OUT"
 mkdir -p "$WORK" "$OUT"
 
-git clone --depth 1 --branch "$VLCKIT_TAG" https://code.videolan.org/videolan/VLCKit.git "$WORK/vlckit"
+git clone --branch 3.x --single-branch https://code.videolan.org/videolan/VLCKit.git "$WORK/vlckit"
 cd "$WORK/vlckit"
+git checkout --detach "$VLCKIT_COMMIT"
 vlckit_commit="$(git rev-parse HEAD)"
 
 # The libvlc commit VLCKit is tested against, and the branch it lives on, are
@@ -33,6 +39,8 @@ cp "$script" "$OUT/"   # kept with the build log, to see what a failed run did
 hash="$(sed -n 's/^TESTEDHASH="\([0-9a-f]*\)".*/\1/p' "$script")"
 branch="$(sed -n 's/.*videolan\/vlc\.git --branch \([^ ]*\).*/\1/p' "$script" | head -1)"
 [ -n "$hash" ] && [ -n "$branch" ] || { echo "can't find the tested libvlc commit in $script" >&2; exit 1; }
+case "$hash" in "$LIBVLC_COMMIT"*|"${LIBVLC_COMMIT:0:${#hash}}") ;; *)
+  echo "note: VLCKit tests libvlc $hash, VideoLAN's package names $LIBVLC_COMMIT" ;; esac
 echo "VLCKit $VLCKIT_TAG ($vlckit_commit), libvlc $branch @ $hash"
 
 # Check out libvlc and apply VLCKit's patches the way its script does, so the
