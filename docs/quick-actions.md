@@ -1,7 +1,7 @@
 <!-- pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE -->
 # Quick actions
 
-The top bar holds `convert` and, after a thin divider, a few controls that change with what's open. Both builds follow this page. Windows has it from the `quick-actions` branch; macOS doesn't have it yet.
+The top bar holds `convert` and, behind a thin divider, a few controls that change with what's open. Both builds follow this page. On Windows they sit after `convert`; on macOS `convert` is at the right edge (the window controls own the left), so they sit just left of it.
 
 ## Rules
 
@@ -26,21 +26,22 @@ Images, archives and documents open in hex until their viewers ship (v0.4 and la
 
 - Drawn as `□ loop` when off and `■ loop` when on (hollow and filled square, with the word, never colour alone).
 - Sets mpv's `loop-file` to `inf` or `no`.
-- Keys: Ctrl+L (Windows), ⌘L (macOS). Also in the right-click menu, which shows a check mark.
+- Keys: Ctrl+L (Windows), ⌘L (macOS). Also in the right-click menu on Windows and the Playback menu on macOS, both with a check mark.
 
 ### Speed (media)
 
 - Drawn as `speed − 1x +`. `−` and `+` step, clicking the value goes back to 1x. A step at either end is greyed out.
 - Steps: 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2. Labels drop trailing zeros: `0.75x`, `1.5x`, `2x`.
 - Sets mpv's `speed` property. mpv keeps pitch by default (its `audio-pitch-correction` is on), so voices don't chipmunk.
-- Keys: `[` slower, `]` faster, Backspace back to 1x. These are mpv's own defaults, so they match what mpv users expect.
+- Keys: `[` slower, `]` faster, Backspace back to 1x. These are mpv's own defaults, so they match what mpv users expect. On macOS they're also in the Playback menu (⌘[ and ⌘] stay next and previous file).
+- macOS plays through VLC: the same steps go to its `rate`, and VLC's audio time-stretch keeps the pitch too.
 
 ### Zoom (text and hex)
 
 - Drawn as `zoom − 100% +`. Same stepper as speed: the value resets to 100%.
-- Steps: 70, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300 %, as a factor on the 13 px viewer font. Row height and the line-number gutter scale with it.
+- Steps: 70, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300 %, as a factor on the viewer font (13 px on Windows, 12 pt on macOS). Row height and the line-number gutter scale with it.
 - Only the file's rows zoom. The bar and banner stay the same size.
-- Keys: Ctrl+= or Ctrl++ (numpad too) in, Ctrl+- out, Ctrl+0 back to 100% (⌘ on macOS). These replace the UI framework's own whole-window zoom.
+- Keys: Ctrl+= or Ctrl++ (numpad too) in, Ctrl+- out, Ctrl+0 back to 100% (⌘ on macOS, where they're in the View menu). These replace the UI framework's own whole-window zoom.
 - Text and hex share one zoom.
 
 ### Bytes per row (hex)
