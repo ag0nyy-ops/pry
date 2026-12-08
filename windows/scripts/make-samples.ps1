@@ -18,6 +18,15 @@ $pal = @("-f", "lavfi", "-i", "testsrc2=size=720x576:rate=25:duration=2", "-f", 
 $qcif = @("-f", "lavfi", "-i", "testsrc2=size=176x144:rate=15:duration=4", "-f", "lavfi", "-i", "sine=frequency=440:duration=4")
 $img = @("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=1", "-frames:v", "1")
 
+# H.264 samples use Windows' own Media Foundation encoder (h264_mf), the same
+# one the converter uses. pry's ffmpeg must not need OpenH264 (see
+# THIRD_PARTY.md), so when h264_mf isn't there (e.g. a runner without Media
+# Foundation) the h264 containers get MPEG-4 Part 2 video instead.
+$ErrorActionPreference = "Continue"
+$encoders = (& $ff -hide_banner -encoders 2>$null) -join "`n"
+$ErrorActionPreference = "Stop"
+$h264 = if ($encoders -match '\bh264_mf\b') { @("-c:v", "h264_mf", "-pix_fmt", "nv12") } else { @("-c:v", "mpeg4") }
+
 # extension -> ffmpeg arguments (inputs, codecs, format)
 $media = [ordered]@{
     "ogg"  = $a + @("-c:a", "libvorbis")
@@ -50,7 +59,7 @@ $media = [ordered]@{
     "avi"  = $av + @("-c:v", "mpeg4", "-c:a", "libmp3lame")
     "divx" = $av + @("-c:v", "mpeg4", "-vtag", "DIVX", "-c:a", "libmp3lame", "-f", "avi")
     "flv"  = $av + @("-c:v", "flv", "-c:a", "libmp3lame", "-ar", "44100")
-    "f4v"  = $av + @("-c:v", "libopenh264", "-c:a", "aac", "-f", "f4v")
+    "f4v"  = $av + $h264 + @("-c:a", "aac", "-f", "f4v")
     "wmv"  = $av + @("-c:v", "wmv2", "-c:a", "wmav2", "-f", "asf")
     "asf"  = $av + @("-c:v", "wmv2", "-c:a", "wmav2")
     "ogv"  = $av + @("-c:v", "libtheora", "-c:a", "libvorbis")
@@ -59,8 +68,8 @@ $media = [ordered]@{
     "mpeg" = $av + @("-c:v", "mpeg2video", "-c:a", "mp2", "-f", "vob")
     "m2v"  = $v + @("-c:v", "mpeg2video", "-f", "mpeg2video")
     "ts"   = $av + @("-c:v", "mpeg2video", "-c:a", "mp2", "-f", "mpegts")
-    "m2ts" = $av + @("-c:v", "libopenh264", "-c:a", "ac3", "-f", "mpegts", "-mpegts_m2ts_mode", "1")
-    "mts"  = $av + @("-c:v", "libopenh264", "-c:a", "ac3", "-f", "mpegts", "-mpegts_m2ts_mode", "1")
+    "m2ts" = $av + $h264 + @("-c:a", "ac3", "-f", "mpegts", "-mpegts_m2ts_mode", "1")
+    "mts"  = $av + $h264 + @("-c:a", "ac3", "-f", "mpegts", "-mpegts_m2ts_mode", "1")
     "rm"   = $av + @("-c:v", "rv10", "-c:a", "real_144", "-ar", "8000", "-ac", "1")
     "rmvb" = $av + @("-c:v", "rv20", "-c:a", "real_144", "-ar", "8000", "-ac", "1", "-f", "rm")
     "mxf"  = $pal + @("-c:v", "mpeg2video", "-c:a", "pcm_s16le", "-ar", "48000")
@@ -70,8 +79,8 @@ $media = [ordered]@{
     "dv"   = $pal + @("-c:v", "dvvideo", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2")
     "wtv"  = $av + @("-c:v", "mpeg2video", "-c:a", "mp2")
     "amv"  = @("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=16:duration=4", "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=22050", "-c:v", "amv", "-pix_fmt", "yuvj420p", "-c:a", "adpcm_ima_amv", "-ac", "1", "-block_size", "1378", "-strict", "-1")
-    "mp4"  = $av + @("-c:v", "libopenh264", "-c:a", "aac")
-    "m4v"  = $av + @("-c:v", "libopenh264", "-c:a", "aac", "-f", "mp4")
+    "mp4"  = $av + $h264 + @("-c:a", "aac")
+    "m4v"  = $av + $h264 + @("-c:a", "aac", "-f", "mp4")
     "mov"  = $av + @("-c:v", "mpeg4", "-c:a", "aac")
     "3gp"  = $qcif + @("-c:v", "h263", "-c:a", "libopencore_amrnb", "-ar", "8000", "-ac", "1", "-b:a", "12.2k")
     "3g2"  = $qcif + @("-c:v", "h263", "-c:a", "aac", "-ar", "8000", "-ac", "1")

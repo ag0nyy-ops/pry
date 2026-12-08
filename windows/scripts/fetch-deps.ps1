@@ -3,15 +3,22 @@
 # Downloads the third-party runtime binaries pry needs into windows/vendor/.
 # They are never committed to git; see windows/THIRD_PARTY.md for licenses.
 #
-#   libmpv-2.dll  from shinchiro/mpv-winbuild-cmake (mpv-dev 7z)
-#   ffmpeg.exe, ffprobe.exe  from BtbN/FFmpeg-Builds (LGPL static build)
+#   libmpv-2.dll            LGPL libmpv (mpv -Dgpl=false)     } built by windows/deps/build.sh,
+#   ffmpeg.exe, ffprobe.exe  LGPL ffmpeg without OpenH264      } published as a deps-* prerelease
+#
+# Both come pinned by SHA-256, so a release build gets exactly the binaries
+# scripts/check-licenses.ps1 was run against. -MpvUrl / -FfmpegUrl (with their
+# -*Sha256 pins) still override them, e.g. to try a newer deps build.
 
 param(
-    [string]$MpvTag = "20261111",
-    [string]$MpvAsset = "mpv-dev-x86_64-20261111-git-bcde6b93cc.7z",
-    # BtbN's "latest" release only keeps the current branch builds (n9.0 was
-    # dropped for n9.1), so this name moves on with ffmpeg releases.
-    [string]$FfmpegAsset = "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip"
+    # windows/deps/TAG at the time the pins below were taken.
+    [string]$DepsTag = "deps-win64-2026.12.07",
+    # Full URLs override the defaults (an archive holding libmpv-2.dll, or
+    # holding ffmpeg.exe and ffprobe.exe). Clear the matching hash when you do.
+    [string]$MpvUrl = "",
+    [string]$FfmpegUrl = "",
+    [string]$MpvSha256 = "1f38db96fb3dbb5fe1dc43a80b6e7890ba2488c57a259c6b38f333e9e798cc1e",
+    [string]$FfmpegSha256 = "6569f4e044939d58d0480ce9c4936940b000a99f5d462f9dfabc7f8233bc0054"
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,36 +29,52 @@ $vendor = Join-Path $root "vendor"
 $dl = Join-Path $vendor "_download"
 New-Item -ItemType Directory -Force $vendor, $dl | Out-Null
 
-function Get-File($url, $out) {
+function Get-File($url, $out, $want = "") {
     if (-not (Test-Path $out)) {
         Write-Host "fetch $url"
         Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
     }
     $hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
     Write-Host "sha256 $hash  $(Split-Path -Leaf $out)"
+    if ($want -and $hash -ne $want.ToLower()) { Remove-Item $out; throw "$(Split-Path -Leaf $out) hash $hash isn't the pinned $want" }
 }
 
-# libmpv. Windows 11's tar.exe is bsdtar/libarchive and reads 7z.
+$deps = "https://github.com/ag0nyy-ops/pry/releases/download/$DepsTag"
+if (-not $MpvUrl) { $MpvUrl = "$deps/libmpv-lgpl-win64.zip" }
+if (-not $FfmpegUrl) { $FfmpegUrl = "$deps/ffmpeg-lgpl-win64.zip" }
+
+function Expand-Any($archive, $dest) {
+    New-Item -ItemType Directory -Force $dest | Out-Null
+    if ($archive -like "*.zip") { Expand-Archive -Force $archive $dest }
+    else { & (Join-Path $env:WINDIR "System32\tar.exe") -xf $archive -C $dest }  # bsdtar reads 7z
+}
+
+# libmpv, loaded at runtime (LGPL, so a user can swap in their own build).
 if (-not (Test-Path (Join-Path $vendor "libmpv-2.dll"))) {
-    $mpv7z = Join-Path $dl $MpvAsset
-    Get-File "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$MpvTag/$MpvAsset" $mpv7z
+    $arc = Join-Path $dl ("mpv-" + [IO.Path]::GetFileName(([Uri]$MpvUrl).AbsolutePath))
+    Get-File $MpvUrl $arc $MpvSha256
     $x = Join-Path $dl "mpv"
-    New-Item -ItemType Directory -Force $x | Out-Null
-    & (Join-Path $env:WINDIR "System32\tar.exe") -xf $mpv7z -C $x
+    Expand-Any $arc $x
     Copy-Item (Get-ChildItem $x -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1).FullName $vendor
+    foreach ($pair in @(@("LICENSE.LGPL.txt", "MPV-LICENSE.txt"), @("Copyright.txt", "MPV-COPYRIGHT.txt"), @("BUILDINFO.txt", "DEPS-BUILDINFO.txt"))) {
+        $f = Get-ChildItem $x -Recurse -Filter $pair[0] | Select-Object -First 1
+        if ($f) { Copy-Item $f.FullName (Join-Path $vendor $pair[1]) }
+    }
 }
 
 # ffmpeg + ffprobe, LGPL build, run as separate processes.
 if (-not (Test-Path (Join-Path $vendor "ffmpeg.exe"))) {
-    $zip = Join-Path $dl $FfmpegAsset
-    Get-File "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$FfmpegAsset" $zip
+    $zip = Join-Path $dl ("ffmpeg-" + [IO.Path]::GetFileName(([Uri]$FfmpegUrl).AbsolutePath))
+    Get-File $FfmpegUrl $zip $FfmpegSha256
     $x = Join-Path $dl "ffmpeg"
-    Expand-Archive -Force $zip $x
+    Expand-Any $zip $x
     foreach ($exe in "ffmpeg.exe", "ffprobe.exe") {
         Copy-Item (Get-ChildItem $x -Recurse -Filter $exe | Select-Object -First 1).FullName $vendor
     }
     $lic = Get-ChildItem $x -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
     if ($lic) { Copy-Item $lic.FullName (Join-Path $vendor "FFMPEG-LICENSE.txt") }
+    # Record where these came from, for the release notices.
+    Set-Content (Join-Path $vendor "SOURCES.txt") "libmpv: $MpvUrl`nffmpeg: $FfmpegUrl" -Encoding utf8
 }
 
 # lottie-web "light" player for Lottie animations (v0.6). The light build has

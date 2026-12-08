@@ -1,0 +1,95 @@
+# pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+#
+# Builds VLCKit for macOS without its GPL modules (macos/deps/build-vlckit.sh),
+# checks that pry's media library still compiles against it, and keeps the zip
+# as a workflow artifact. When that passes and no release named in
+# macos/deps/TAG exists yet, it publishes the zip as a prerelease with that
+# tag, which macos/scripts/fetch-deps.sh downloads. To publish a new build,
+# change TAG. These prereleases only hold build dependencies, never a pry
+# release.
+name: deps-macos
+
+on:
+  push:
+    paths: ["macos/deps/**", ".github/workflows/deps-macos.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deps-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build VLCKit without GPL modules
+        run: WORK="$PWD/work" ./macos/deps/build-vlckit.sh
+
+      - name: pry's media library builds against it
+        run: |
+          rm -rf macos/Vendor/VLCKit.xcframework && mkdir -p macos/Vendor
+          ditto -x -k work/out/VLCKit-lgpl-macos-arm64.zip macos/Vendor
+          cd macos && swift build -c release --product PryMedia
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deps-macos
+          if-no-files-found: ignore
+          path: |
+            work/out/*.zip
+            work/out/SHA256SUMS.txt
+            work/out/vlc-modules.txt
+            work/out/vlckit-build-script.sh
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/licence-blockers'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if this tag is already published
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(tr -d '[:space:]' < macos/deps/TAG)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.tag.outputs.exists != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: deps-macos
+          path: out
+
+      - name: Publish the prerelease
+        if: steps.tag.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          {
+            echo "Build dependencies for pry's macOS release, made by macos/deps/build-vlckit.sh. Not a pry release."
+            echo
+            echo '- `VLCKit-lgpl-macos-arm64.zip`: VLCKit.xcframework (macOS, arm64), VideoLAN'"'"'s build without the stream output modules and dmxmus, so LGPL 2.1+ only.'
+            echo
+            echo 'SHA-256:'
+            echo '```'
+            cat out/SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+            --title "$TAG (macOS build dependencies)" --notes-file notes.md \
+            out/VLCKit-lgpl-macos-arm64.zip out/SHA256SUMS.txt
