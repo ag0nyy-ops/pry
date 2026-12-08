@@ -16,7 +16,7 @@ No third-party binaries are in git. The build scripts download them (`windows/sc
 | lottie-web `lottie_light.min.js` 5.12.2 | Windows | MIT | **yes** | `LOTTIE-LICENSE.txt` (fetched next to it) |
 | Windows `tar.exe` (bsdtar), Windows.Data.Pdf, WIC, Media Foundation, WebView2 Runtime | Windows | part of Windows | n/a | pry uses the user's copy and ships none of them |
 | unrar | both | non-free (forbids recreating RAR compression) | n/a | **not used.** RAR is read through Windows' bsdtar (libarchive's own RAR reader, BSD-2-Clause), extract only |
-| VLCKit 3.7.3 | macOS | LGPL-2.1-or-later, but the binary has GPL modules (`stream_out_*`, `dmxmus`) | **no** | a VLCKit build without stream output and `dmxmus`, or ship the Mac app under GPL terms with a source offer |
+| VLCKit 3.7.3 (built by `macos/deps/build-vlckit.sh`, no stream output, no `dmxmus`) | macOS | LGPL-2.1-or-later | **yes** | ship `VLCKit-LGPL-2.1.txt` and `VLCKit-BUILDINFO.txt` (already in `bundle.sh`), and link the `deps-macos-*` release and `build-vlckit.sh` as the source |
 | FFmpeg 9.1 (built from source) | macOS | LGPL-2.1-or-later | **yes** | ship `COPYING.LGPLv2.1` (already in `bundle.sh`) and a link to the exact source tarball |
 
 ## Decisions written down
@@ -24,7 +24,7 @@ No third-party binaries are in git. The build scripts download them (`windows/sc
 - **`self_cell`** is offered as "Apache-2.0 OR GPL-2.0-only". pry uses it under Apache-2.0.
 - **`libbz2-rs-sys`** is under the bzip2-1.0.6 license (BSD-like). Its text is in the crate licence file.
 - **H.264.** pry encodes H.264 only with Windows' own Media Foundation encoder (`h264_mf`), never OpenH264, so a pry ffmpeg doesn't need OpenH264 at all. `make-samples.ps1` no longer uses it either. Removing it from the ffmpeg build takes away the one encoder whose patent cover (Cisco's) only applies to Cisco's own binaries. It doesn't make H.264 patent-free: ffmpeg's and mpv's built-in H.264 decoders are still in the binaries, as in every open-source player. That part is a patent question, not a license one, and isn't settled here.
-- **LGPL binaries** (ffmpeg, libmpv) are loaded at runtime or run as separate programs, so a user can swap in their own build. A release must include the LGPL text (LGPL-3.0 also needs the GPL-3.0 text it builds on) and a link to the exact source of that build. `fetch-deps.ps1` writes the download URLs to `vendor/SOURCES.txt` for this.
+- **LGPL binaries** (ffmpeg, libmpv, VLCKit) are loaded at runtime or run as separate programs, so a user can swap in their own build. A release must include the LGPL text (LGPL-3.0 also needs the GPL-3.0 text it builds on) and a link to the exact source of that build. `fetch-deps.ps1` writes the download URLs to `vendor/SOURCES.txt` for this.
 
 ## Checking before a release
 
@@ -37,6 +37,8 @@ python scripts/third-party-licenses.py  # writes vendor/THIRD-PARTY-LICENSES.txt
 ```
 
 CI runs both checks on every Windows build, and either one failing fails the build. The Windows binaries come from `windows/deps/build.sh` (workflow `deps.yml`), published as a `deps-win64-*` prerelease on this repo; that prerelease is build input, not a pry release.
+
+macOS: `macos/scripts/fetch-deps.sh` downloads VLCKit from the `deps-macos-*` prerelease (checksum pinned) and builds ffmpeg as LGPL. The VLCKit build itself (`macos/deps/build-vlckit.sh`, workflow `deps-macos.yml`) fails if a GPL module is left in, and its CI step builds pry's media library against the result.
 
 The release zip then carries: `LICENSE`, `TRADEMARK.md`, this file, `THIRD-PARTY-LICENSES.txt`, `WebView2-SDK-LICENSE.txt`, `FFMPEG-LICENSE.txt` plus the LGPL/GPL texts, `LOTTIE-LICENSE.txt`, `MPV-LICENSE.txt`, `MPV-COPYRIGHT.txt`, and `SOURCES.txt`.
 

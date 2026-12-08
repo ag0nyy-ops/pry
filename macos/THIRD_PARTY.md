@@ -7,16 +7,16 @@ pry links them dynamically or runs them as separate programs, so you can swap in
 ## VLCKit 3.7.3 (media playback)
 
 - License: LGPL-2.1-or-later ([COPYING](https://code.videolan.org/videolan/VLCKit/-/blob/3.x/COPYING))
-- Binary: official VideoLAN package `VLCKit-3.7.3-319ed2c0-79128878.tar.xz` from https://download.videolan.org/pub/cocoapods/prod/ (sha256 `019afdae4e2e2d0f3ac325fac8f7ba0af25dca70b9d157df7d60db88e0be8e5d`). macOS slice: arm64 + x86_64.
-- Source: https://code.videolan.org/videolan/VLCKit (branch `3.x`) and https://code.videolan.org/videolan/vlc (3.0.x). The libvlc build inside the package includes FFmpeg 4.4.5 (LGPL).
+- Binary: `VLCKit-lgpl-macos-arm64.zip` from the [`deps-macos-2026.12.07`](https://github.com/ag0nyy-ops/pry/releases/tag/deps-macos-2026.12.07) prerelease on this repo (sha256 `3f13f46a4f43edbfe6aef59dce8285101462d18639650681908c4f52a30c6d9e`), built by [`deps/build-vlckit.sh`](deps/build-vlckit.sh) in CI (workflow `deps-macos.yml`). macOS slice: arm64 only, so the Mac app needs Apple Silicon.
+- Source: https://code.videolan.org/videolan/VLCKit (commit `319ed2c0`, the one VideoLAN's 3.7.3 package names) and https://code.videolan.org/videolan/vlc (3.0.x at `79128878`, plus VLCKit's own patches). The exact commits are in `BUILDINFO.txt` in the zip, shipped as `pry.app/Contents/Resources/licenses/VLCKit-BUILDINFO.txt`.
 - Linked dynamically from `libPryMedia.dylib`. That library is loaded only when a media file is opened.
 
-**License flag:** VideoLAN builds this binary with the GPL-only decoders turned off (`--disable-a52 --disable-faad --disable-mad --disable-dvdnav --disable-dvdread --disable-goom ...`). Some GPL-licensed modules are still compiled in:
+**Why pry builds its own:** VideoLAN's official package builds without the GPL-only decoders (`--disable-a52 --disable-faad --disable-mad --disable-dvdnav --disable-dvdread --disable-goom ...`), but still links in two kinds of GPL modules:
 
 - the stream output and transcode modules (`stream_out_*`). VideoLAN's own notes say these "stay under GPL".
 - the `dmxmus` demuxer, which carries a "GPL version 2 or later" notice.
 
-pry never calls stream output or transcoding, but those modules ship inside the binary. A release that bundles this VLCKit binary is therefore a combined work under the GPL. pry's MIT code is GPL-compatible, so the source stays MIT, but the **release binary** would carry GPL terms. No release has been published yet. The way out is a VLCKit build without those modules (`--disable-sout` and no `dmxmus`), built in CI. **Still open, and it blocks a macOS release.** See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for the summary of both platforms.
+pry never uses either, so `build-vlckit.sh` runs VideoLAN's own build with those modules added to the list its build script deletes before linking. It also drops the chromecast demux filter: that one is LGPL, but it only works with the chromecast stream output and VLC registers it under that module's name. The build fails if any of them is still on the generated static module list, still in the libvlc install, or has an entry point in the framework binary. The module list of each build is kept as `vlc-modules.txt` in the workflow's artifact. What's left is LGPL-2.1-or-later only, so this is **no longer a release blocker**. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for the summary of both platforms.
 
 ## FFmpeg 9.1 (`ffmpeg`, `ffprobe`: waveform peaks now, the converter in v0.3)
 
