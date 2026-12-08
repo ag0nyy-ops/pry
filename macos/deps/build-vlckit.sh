@@ -24,7 +24,9 @@ WORK="${WORK:-$PWD/work}"
 OUT="$WORK/out"
 # Matched the way VLCKit 3 matches its own list: any plugin file whose name
 # contains the word, so stream_out_ covers every libstream_out_*_plugin.a.
-REMOVE=(stream_out_ dmxmus)
+# demux_chromecast is LGPL itself but only works with the chromecast stream
+# output, and VLC names it stream_out_chromecast, so it goes too.
+REMOVE=(stream_out_ dmxmus demux_chromecast)
 
 rm -rf "$WORK/vlckit" "$OUT"
 mkdir -p "$WORK" "$OUT"
