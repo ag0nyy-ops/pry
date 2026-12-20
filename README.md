@@ -7,6 +7,17 @@ A fast file opener and converter for the files your computer's built-in apps can
 | macOS    | [`macos/`](macos/) |
 | Windows  | [`windows/`](windows/) |
 
+## Status
+
+**v0.1 on both platforms:** media playback with an audio waveform, and a memory-mapped text and hex view for everything else. Both open a window in under 300 ms. The HTML viewer, converter, image viewer, archives, documents and a code editor are in progress on their own branches.
+
+## Build
+
+- **macOS** (Swift, SwiftUI + AppKit): `cd macos && scripts/fetch-deps.sh && scripts/bundle.sh`. Full steps in [`macos/README.md`](macos/README.md).
+- **Windows** (Rust): `cd windows`, `./scripts/fetch-deps.ps1`, then `cargo build --release`. Full steps in [`windows/README.md`](windows/README.md).
+
+Third-party binaries (VLCKit, libmpv, ffmpeg) are fetched at build time and never committed.
+
 ## License
 
 The code is under the [MIT License](LICENSE): copy it, change it, ship it.
