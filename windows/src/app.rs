@@ -1,4 +1,4 @@
-// pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+// pry Â· Â© 2026 Jay Â· https://github.com/ag0nyy-ops/pry Â· MIT, see LICENSE
 //! The window: a black tab bar with `convert`, and the content below it.
 
 use std::io::Read;
@@ -10,7 +10,11 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::actions::{self, Set, Settings};
+use crate::convert;
 use crate::detect::{self, Kind};
+use crate::html;
+use crate::resident;
 use crate::mpv::Player;
 use crate::viewer::{Mode, Source, Viewer};
 use crate::waveform::Waveform;
@@ -27,6 +31,14 @@ enum Msg {
     Player(Result<Player, String>),
     NoPrestart,
     Neighbour(Option<PathBuf>),
+    /// A page for the HTML viewer. MHTML arrives already parsed.
+    Page { id: u64, path: PathBuf, mhtml: Option<Arc<html::Mhtml>> },
+    /// Something the page's webview reported, tagged with its open id.
+    Html(u64, html::Event),
+    /// Another launch handed this resident pry a file. The window is
+    /// already shown. `reply` is kept only for `--bench-warm`.
+    Remote { req: resident::Request, reply: Option<resident::Reply>, received: Instant, shown: Instant },
+    Tray(resident::TrayCmd),
 }
 
 enum Content {
@@ -34,6 +46,7 @@ enum Content {
     Loading,
     Media,
     View(Viewer),
+    Page(html::View),
 }
 
 pub struct App {
@@ -57,16 +70,105 @@ pub struct App {
     wave_for: Option<PathBuf>,
     convert_open: bool,
     fullscreen: bool,
+    /// Loop, speed, zoom and hex width: the bar's quick actions.
+    settings: Settings,
+    /// The current or last conversion. It outlives switching files.
+    convert_job: Option<convert::Job>,
+    /// This process is the session's resident pry: closing the window hides
+    /// it to the tray instead of quitting.
+    resident_on: bool,
+    tray: Option<resident::Tray>,
+    quitting: bool,
+    /// Hiding to the tray takes two frames: one to draw the empty window (so
+    /// the next show never flashes the old file), then hide.
+    hide_stage: u8,
+    /// The open file is a page, even while its source or hex is shown.
+    opened_as_page: bool,
+    page_loaded: bool,
+    /// A page waiting for the window to be visible before WebView2 starts:
+    /// starting it earlier blocks the first frames and delays the window.
+    pending_page: Option<(PathBuf, Option<Arc<html::Mhtml>>)>,
+    /// A short note at the right of the bar, e.g. a link that wasn't followed.
+    notice: Option<(String, Instant)>,
     bench: Option<Bench>,
 }
 
+/// How a top-bar item looks and reacts.
+#[derive(Clone, Copy)]
+enum Item {
+    /// Plain grey text, not clickable.
+    Label,
+    /// Clickable text. `active` is drawn white, like an open panel.
+    Button { active: bool, enabled: bool },
+    /// A clickable value, brighter than a button at rest.
+    Value,
+}
+
+/// Lays out top-bar items left to right.
+struct BarRow {
+    x: f32,
+    rect: Rect,
+}
+
+impl BarRow {
+    const FONT: f32 = 14.0;
+
+    fn item(&mut self, ui: &mut egui::Ui, id: &str, text: &str, kind: Item) -> egui::Response {
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(Self::FONT), Color32::WHITE);
+        let w = galley.size().x;
+        // A few px of slack each side so small glyphs like "+" are easy to hit.
+        let hit = Rect::from_min_max(Pos2::new(self.x - 4.0, self.rect.min.y), Pos2::new(self.x + w + 4.0, self.rect.max.y));
+        let sense = match kind {
+            Item::Label | Item::Button { enabled: false, .. } => Sense::hover(),
+            _ => Sense::click(),
+        };
+        let resp = ui.interact(hit, ui.scope_id().with(("bar", id)), sense);
+        let color = match kind {
+            Item::Label => Color32::from_gray(120),
+            Item::Button { enabled: false, .. } => Color32::from_gray(70),
+            Item::Button { active, .. } if active || resp.hovered() => Color32::WHITE,
+            Item::Button { .. } => Color32::from_gray(150),
+            Item::Value if resp.hovered() => Color32::WHITE,
+            Item::Value => Color32::from_gray(225),
+        };
+        let pos = Pos2::new(self.x, self.rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley_with_override_text_color(pos, galley, color);
+        self.x += w + 7.0;
+        resp
+    }
+
+    fn gap(&mut self) {
+        self.x += 11.0;
+    }
+
+    /// "âˆ’  value  +": the ends step, the value resets.
+    fn stepper(&mut self, ui: &mut egui::Ui, id: &str, value: &str, at_min: bool, at_max: bool) -> i32 {
+        let mut out = 0;
+        if self.item(ui, &format!("{id}-"), "\u{2212}", Item::Button { active: false, enabled: !at_min }).clicked() {
+            out = -1;
+        }
+        if self.item(ui, &format!("{id}="), value, Item::Value).clicked() {
+            out = i32::MIN;
+        }
+        if self.item(ui, &format!("{id}+"), "+", Item::Button { active: false, enabled: !at_max }).clicked() {
+            out = 1;
+        }
+        out
+    }
+}
+
 struct Bench {
+    /// `started_ms` is the time at `started`, in ms since the measured
+    /// process was created: this one (cold), or the launching one (warm).
     started: Instant,
     started_ms: f64,
     frames: u32,
     window_ms: Arc<OnceLock<f64>>,
+    first_frame_ms: Option<f64>,
     marks: Vec<(&'static str, f64)>,
     deadline: Instant,
+    /// Warm runs answer the launching process instead of printing.
+    reply: Option<resident::Reply>,
 }
 
 impl Bench {
@@ -109,10 +211,15 @@ impl App {
         };
         win::style_main_window(hwnd);
         cc.egui_ctx.set_fonts(system_fonts());
+        // Ctrl+= and Ctrl+- zoom the text and hex views, not the whole UI.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::BLACK;
         visuals.window_fill = Color32::BLACK;
         visuals.override_text_color = Some(Color32::from_gray(225));
+        // Square tooltips and menus, like the rest of the window.
+        visuals.window_corner_radius = egui::CornerRadius::ZERO;
+        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
         cc.egui_ctx.set_visuals(visuals);
 
         let (tx, rx) = channel();
@@ -133,6 +240,12 @@ impl App {
             wave_for: None,
             convert_open: false,
             fullscreen: false,
+            settings: Settings::default(),
+            convert_job: None,
+            opened_as_page: false,
+            page_loaded: false,
+            pending_page: None,
+            notice: None,
             bench: args.bench.then(|| Bench {
                 started,
                 started_ms,
@@ -145,10 +258,26 @@ impl App {
                     });
                     slot
                 },
+                first_frame_ms: None,
                 marks: vec![("main", started_ms), ("app_new", win::ms_since_process_start())],
                 deadline: Instant::now() + std::time::Duration::from_secs(10),
+                reply: None,
             }),
+            resident_on: false,
+            tray: None,
+            quitting: false,
+            hide_stage: 0,
         };
+        if let Some(server) = args.resident {
+            app.start_resident(&cc.egui_ctx, server);
+        }
+        if args.tray {
+            // Started hidden at sign-in. eframe shows the window after its first
+            // paint regardless, so keep it invisible until it's hidden for real.
+            win::set_transparent(hwnd, true);
+            app.hide_stage = 1;
+            app.warm_player(&cc.egui_ctx);
+        }
         if let Some(pre) = args.prestart {
             let _ = pre.notify.set(cc.egui_ctx.clone());
             app.player_starting = true;
@@ -166,6 +295,119 @@ impl App {
             app.open(&cc.egui_ctx, f);
         }
         app
+    }
+
+    /// Becomes the session's resident pry: listens for launches and adds the
+    /// tray icon. Spec: docs/resident.md.
+    fn start_resident(&mut self, ctx: &egui::Context, server: resident::Server) {
+        let (tx, c, hwnd) = (self.tx.clone(), ctx.clone(), self.hwnd);
+        let listening = server.listen(move |req, reply| {
+            let received = Instant::now();
+            // A hidden eframe window runs no frames, so show it from here.
+            win::show_window(hwnd);
+            let shown = Instant::now();
+            // Only a warm bench waits for an answer; everyone else is told
+            // "ok" at once so the launching process exits right away.
+            let reply = if req.bench_since.is_some() {
+                Some(reply)
+            } else {
+                reply.send("ok");
+                None
+            };
+            let _ = tx.send(Msg::Remote { req, reply, received, shown });
+            c.request_repaint();
+        });
+        if !listening {
+            return;
+        }
+        self.resident_on = true;
+        let (tx, c, hwnd) = (self.tx.clone(), ctx.clone(), self.hwnd);
+        self.tray = resident::Tray::start(move |cmd| {
+            if cmd == resident::TrayCmd::Open {
+                win::show_window(hwnd);
+            }
+            let _ = tx.send(Msg::Tray(cmd));
+            c.request_repaint();
+        });
+    }
+
+    /// Starts libmpv in the background so the next media file opens warm.
+    /// Only for the resident pry, and only while nothing is on screen, so
+    /// opening a text file never waits on it.
+    fn warm_player(&mut self, ctx: &egui::Context) {
+        if self.resident_on && self.player.is_none() && !self.player_starting && self.player_error.is_none() {
+            self.ensure_player(ctx);
+        }
+    }
+
+    /// Ctrl+W or the close button: empty the window, then hide it.
+    fn to_tray(&mut self, ctx: &egui::Context) {
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+        self.open_id += 1;
+        self.content = Content::Empty;
+        self.path = None;
+        self.wave = None;
+        self.wave_for = None;
+        self.pending_media = None;
+        self.pending_page = None;
+        self.opened_as_page = false;
+        self.notice = None;
+        self.convert_open = false;
+        if self.fullscreen {
+            self.toggle_fullscreen(ctx);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title("pry".into()));
+        self.hide_stage = 1;
+        ctx.request_repaint();
+    }
+
+    /// Ctrl+Q, the menu or the tray: really quit.
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        if win::is_visible(self.hwnd) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            // A hidden window gets no frame to close in. Clean up the same
+            // way `on_exit` does, then leave.
+            self.shutdown();
+            std::process::exit(0);
+        }
+    }
+
+    /// Stops conversions (removing their temp files), the page, mpv and the
+    /// tray icon.
+    fn shutdown(&mut self) {
+        self.convert_job = None;
+        self.content = Content::Empty;
+        self.wave = None;
+        self.player = None;
+        self.tray = None;
+    }
+
+    /// Ctrl+W: to the tray when resident, else quit.
+    fn close_window(&mut self, ctx: &egui::Context) {
+        if self.resident_on {
+            self.to_tray(ctx);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn set_resident(&mut self, ctx: &egui::Context, on: bool) {
+        let _ = resident::set_enabled(on);
+        if on && !self.resident_on {
+            if let resident::Claim::Server(s) = resident::claim() {
+                self.start_resident(ctx, s);
+            }
+        } else if !on {
+            self.resident_on = false;
+            self.tray = None;
+            if !win::is_visible(self.hwnd) {
+                self.quit(ctx);
+            }
+        }
     }
 
     fn ensure_player(&mut self, ctx: &egui::Context) {
@@ -200,6 +442,10 @@ impl App {
         self.open_id += 1;
         let id = self.open_id;
         self.content = Content::Loading;
+        self.opened_as_page = false;
+        self.page_loaded = false;
+        self.pending_page = None;
+        self.notice = None;
         self.wave = None;
         self.wave_for = None;
         if let Some(p) = &self.player {
@@ -231,6 +477,23 @@ impl App {
                 match found.kind {
                     Kind::Media { .. } => {
                         let _ = tx.send(Msg::Detected { path, id });
+                    }
+                    Kind::Html => {
+                        // MHTML is one file holding the page and its parts;
+                        // parse it here, off the UI thread.
+                        if html::is_mhtml(&head) {
+                            match std::fs::read(&path).ok().and_then(|b| html::Mhtml::parse(&b)) {
+                                Some(m) => {
+                                    let _ = tx.send(Msg::Page { id, path, mhtml: Some(Arc::new(m)) });
+                                }
+                                None => {
+                                    let banner = Some("This MHTML archive couldn't be read, so it's shown as text.".to_string());
+                                    let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner });
+                                }
+                            }
+                        } else {
+                            let _ = tx.send(Msg::Page { id, path, mhtml: None });
+                        }
                     }
                     Kind::Text => {
                         let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
@@ -287,7 +550,22 @@ impl App {
                 Msg::Player(res) => {
                     self.player_starting = false;
                     match res {
-                        Ok(p) => self.player = Some(p),
+                        Ok(p) => {
+                            if self.resident_on {
+                                // Keep mpv's video output alive while idle, so a
+                                // video handed to the resident starts as fast as audio.
+                                p.set("force-window", "yes");
+                            }
+                            // Anything set before mpv was up. At the defaults
+                            // this sends nothing, so first audio isn't touched.
+                            if self.settings.looping {
+                                p.set_loop(true);
+                            }
+                            if self.settings.speed != actions::SPEED_DEFAULT {
+                                p.set_speed(self.settings.speed_value());
+                            }
+                            self.player = Some(p);
+                        }
                         Err(e) => self.player_error = Some(e),
                     }
                 }
@@ -298,6 +576,43 @@ impl App {
                     }
                 }
                 Msg::Neighbour(Some(p)) => self.open(ctx, p),
+                Msg::Page { id, path, mhtml } if id == self.open_id => {
+                    self.opened_as_page = true;
+                    self.pending_page = Some((path, mhtml));
+                }
+                Msg::Html(id, e) if id == self.open_id => self.page_event(ctx, e),
+                Msg::Remote { req, reply, received, shown } => {
+                    self.hide_stage = 0;
+                    if let Some(p) = req.path {
+                        self.open(ctx, p);
+                    }
+                    if let (Some(since), Some(reply)) = (req.bench_since, reply) {
+                        // Time from the launching process's creation.
+                        let now_ms = win::now_filetime().saturating_sub(since) as f64 / 10_000.0;
+                        let started_ms = now_ms - received.elapsed().as_secs_f64() * 1000.0;
+                        let b = Bench {
+                            started: received,
+                            started_ms,
+                            frames: 0,
+                            window_ms: Arc::default(),
+                            first_frame_ms: None,
+                            marks: vec![("received", started_ms)],
+                            deadline: Instant::now() + std::time::Duration::from_secs(10),
+                            reply: Some(reply),
+                        };
+                        let _ = b.window_ms.set(b.ms(shown));
+                        self.bench = Some(b);
+                    }
+                    ctx.request_repaint();
+                }
+                Msg::Tray(cmd) => match cmd {
+                    resident::TrayCmd::Open => self.hide_stage = 0,
+                    resident::TrayCmd::ToggleResident => self.set_resident(ctx, !resident::enabled()),
+                    resident::TrayCmd::ToggleAutostart => {
+                        let _ = resident::set_autostart(!resident::autostart());
+                    }
+                    resident::TrayCmd::Quit => self.quit(ctx),
+                },
                 _ => {}
             }
         }
@@ -326,14 +641,119 @@ impl App {
         });
     }
 
-    fn toggle_loop(&self) {
+    fn toggle_loop(&mut self) {
+        self.settings.looping = !self.settings.looping;
         if let Some(p) = &self.player {
-            let on = !p.state.lock().unwrap().looping;
-            p.set_loop(on);
+            p.set_loop(self.settings.looping);
+        }
+    }
+
+    /// `delta` is a step, or `i32::MIN` to go back to 1x.
+    fn change_speed(&mut self, delta: i32) {
+        let moved = if delta == i32::MIN { self.settings.reset_speed() } else { self.settings.step_speed(delta) };
+        if let (true, Some(p)) = (moved, &self.player) {
+            p.set_speed(self.settings.speed_value());
+        }
+    }
+
+    /// `delta` is a step, or `i32::MIN` to go back to 100%.
+    fn change_zoom(&mut self, delta: i32) {
+        if delta == i32::MIN {
+            self.settings.reset_zoom();
+        } else {
+            self.settings.step_zoom(delta);
+        }
+    }
+
+    /// Which quick actions fit what's on screen. Hex follows the view, so a
+    /// text file switched to hex with Ctrl+H gets the hex actions.
+    fn action_set(&self) -> Set {
+        match &self.content {
+            Content::Media => Set::Media,
+            Content::View(v) if v.mode == Mode::Hex => Set::Hex,
+            Content::View(_) => Set::Text,
+            Content::Page(_) => Set::Page,
+            Content::Empty | Content::Loading => Set::None,
+        }
+    }
+
+    /// Starts WebView2 for a page. If it can't start, the page shows as text
+    /// with the reason on top.
+    fn show_page(&mut self, ctx: &egui::Context, path: &std::path::Path, mhtml: Option<Arc<html::Mhtml>>) {
+        self.opened_as_page = true;
+        self.page_loaded = false;
+        let (tx, c, id) = (self.tx.clone(), ctx.clone(), self.open_id);
+        let on_event = move |e| {
+            let _ = tx.send(Msg::Html(id, e));
+            c.request_repaint();
+        };
+        match html::View::new(self.hwnd, html::Site::for_file(path, mhtml), on_event) {
+            Ok(v) => self.content = Content::Page(v),
+            Err(e) => {
+                let banner = Some(format!("The HTML viewer couldn't start (WebView2: {e}), so this page is shown as text."));
+                let (tx, ctx, path) = (self.tx.clone(), ctx.clone(), path.to_path_buf());
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner });
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn page_event(&mut self, ctx: &egui::Context, e: html::Event) {
+        use html::Key as K;
+        match e {
+            html::Event::Loaded => {
+                self.page_loaded = true;
+                if let Some(b) = &mut self.bench {
+                    let t = b.ms(Instant::now());
+                    b.marks.push(("page_loaded", t));
+                }
+            }
+            html::Event::Blocked(url) => self.notice = Some((format!("link not followed: {url}"), Instant::now())),
+            html::Event::Open(path) => self.open(ctx, path),
+            html::Event::Key(k) => match k {
+                K::Close => self.close_window(ctx),
+                K::Convert => self.convert_open = !self.convert_open,
+                K::Hex => self.toggle_view_mode(ctx),
+                K::Next => self.step_file(1),
+                K::Prev => self.step_file(-1),
+                K::ZoomIn => self.change_zoom(1),
+                K::ZoomOut => self.change_zoom(-1),
+                K::ZoomReset => self.change_zoom(i32::MIN),
+                K::Fullscreen => self.toggle_fullscreen(ctx),
+                K::Escape if self.fullscreen => self.toggle_fullscreen(ctx),
+                K::Escape => {}
+                K::Menu => self.menu(ctx),
+            },
+        }
+    }
+
+    /// Between a page and its markup: `source` and `page` in the bar.
+    fn toggle_page_source(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.path.clone() else { return };
+        match &self.content {
+            Content::Page(_) => {
+                let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
+                    ctx.request_repaint();
+                });
+            }
+            Content::View(_) => self.open(ctx, path),
+            _ => {}
         }
     }
 
     fn toggle_view_mode(&mut self, ctx: &egui::Context) {
+        if let (Content::Page(_), Some(path)) = (&self.content, self.path.clone()) {
+            let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner: None });
+                ctx.request_repaint();
+            });
+            return;
+        }
         if let (Content::View(v), Some(path)) = (&self.content, self.path.clone()) {
             let mode = if v.mode == Mode::Hex { Mode::Text } else { Mode::Hex };
             let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
@@ -364,8 +784,11 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::H) {
             self.toggle_view_mode(ctx);
         }
-        if pressed(Modifiers::COMMAND, Key::Q) || pressed(Modifiers::COMMAND, Key::W) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if pressed(Modifiers::COMMAND, Key::Q) {
+            self.quit(ctx);
+        }
+        if pressed(Modifiers::COMMAND, Key::W) {
+            self.close_window(ctx);
         }
         if pressed(Modifiers::COMMAND, Key::ArrowRight) {
             self.step_file(1);
@@ -381,6 +804,29 @@ impl App {
         }
         if pressed(Modifiers::NONE, Key::F10) {
             self.menu(ctx);
+        }
+        if matches!(self.action_set(), Set::Text | Set::Hex | Set::Page) {
+            // Ctrl+= and Ctrl++ (Shift is ignored), plus the numpad keys.
+            if pressed(Modifiers::COMMAND, Key::Equals) || pressed(Modifiers::COMMAND, Key::Plus) {
+                self.change_zoom(1);
+            }
+            if pressed(Modifiers::COMMAND, Key::Minus) {
+                self.change_zoom(-1);
+            }
+            if pressed(Modifiers::COMMAND, Key::Num0) {
+                self.change_zoom(i32::MIN);
+            }
+        }
+        if self.is_media() {
+            if pressed(Modifiers::NONE, Key::OpenBracket) {
+                self.change_speed(-1);
+            }
+            if pressed(Modifiers::NONE, Key::CloseBracket) {
+                self.change_speed(1);
+            }
+            if pressed(Modifiers::NONE, Key::Backspace) {
+                self.change_speed(i32::MIN);
+            }
         }
         if self.is_media() {
             if let Some(p) = &self.player {
@@ -413,15 +859,11 @@ impl App {
         const HEX: u32 = 6;
         const CONVERT: u32 = 7;
         const QUIT: u32 = 8;
+        const STAY: u32 = 9;
+        const LOGIN: u32 = 10;
         let media = self.is_media() && self.player.is_some();
-        let (paused, looping) = self
-            .player
-            .as_ref()
-            .map(|p| {
-                let s = p.state.lock().unwrap();
-                (s.paused, s.looping)
-            })
-            .unwrap_or((false, false));
+        let paused = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().paused);
+        let looping = self.settings.looping;
         let view_mode = match &self.content {
             Content::View(v) => Some(v.mode),
             _ => None,
@@ -443,6 +885,9 @@ impl App {
             MenuItem::Item { id: FULL, label: "Full screen\tF11", checked: self.fullscreen, enabled: true },
             MenuItem::Separator,
             MenuItem::Item { id: CONVERT, label: "Convert\tCtrl+E", checked: false, enabled: true },
+            MenuItem::Separator,
+            MenuItem::Item { id: STAY, label: "Keep pry in the tray", checked: resident::enabled(), enabled: true },
+            MenuItem::Item { id: LOGIN, label: "Start pry when I sign in", checked: resident::autostart(), enabled: true },
             MenuItem::Item { id: QUIT, label: "Quit\tCtrl+Q", checked: false, enabled: true },
         ];
         match win::popup_menu(self.hwnd, &items) {
@@ -457,7 +902,11 @@ impl App {
             Some(HEX) => self.toggle_view_mode(ctx),
             Some(FULL) => self.toggle_fullscreen(ctx),
             Some(CONVERT) => self.convert_open = !self.convert_open,
-            Some(QUIT) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(QUIT) => self.quit(ctx),
+            Some(STAY) => self.set_resident(ctx, !resident::enabled()),
+            Some(LOGIN) => {
+                let _ = resident::set_autostart(!resident::autostart());
+            }
             _ => {}
         }
     }
@@ -470,20 +919,195 @@ impl App {
         if resp.clicked() {
             self.convert_open = !self.convert_open;
         }
+        self.quick_actions(ui, Rect::from_min_max(Pos2::new(label_rect.max.x, rect.min.y), rect.max));
         ui.painter().hline(rect.x_range(), rect.max.y - 0.5, egui::Stroke::new(1.0, Color32::from_gray(28)));
     }
 
+    /// The controls after `convert` that change with the open file. Spec:
+    /// docs/quick-actions.md.
+    fn quick_actions(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let set = self.action_set();
+        if set == Set::None {
+            return;
+        }
+        let sep_x = rect.min.x + 4.5;
+        ui.painter().vline(sep_x, (rect.center().y - 7.0)..=(rect.center().y + 7.0), egui::Stroke::new(1.0, Color32::from_gray(48)));
+        let mut row = BarRow { x: rect.min.x + 18.0, rect };
+        let s = self.settings.clone();
+        match set {
+            Set::Media => {
+                // Filled square = on, hollow = off, with the word next to it.
+                let looping = if s.looping { "\u{25A0} loop" } else { "\u{25A1} loop" };
+                if row.item(ui, "loop", looping, Item::Button { active: s.looping, enabled: true }).clicked() {
+                    self.toggle_loop();
+                }
+                row.gap();
+                row.item(ui, "speed-label", "speed", Item::Label);
+                let label = actions::speed_label(s.speed_value());
+                let d = row.stepper(ui, "speed", &label, s.speed == 0, s.speed + 1 == actions::SPEEDS.len());
+                if d != 0 {
+                    self.change_speed(d);
+                }
+            }
+            Set::Hex => {
+                row.item(ui, "bytes-label", "bytes", Item::Label);
+                for &w in actions::HEX_WIDTHS {
+                    if row.item(ui, &format!("w{w}"), &w.to_string(), Item::Button { active: s.hex_width == w, enabled: true }).clicked() {
+                        self.settings.hex_width = w;
+                    }
+                }
+                row.gap();
+                self.zoom_stepper(ui, &mut row, &s);
+            }
+            Set::Text => {
+                self.zoom_stepper(ui, &mut row, &s);
+                if self.opened_as_page {
+                    row.gap();
+                    if row.item(ui, "page", "page", Item::Button { active: false, enabled: true }).clicked() {
+                        self.toggle_page_source(ui.ctx());
+                    }
+                }
+            }
+            Set::Page => {
+                self.zoom_stepper(ui, &mut row, &s);
+                row.gap();
+                if row.item(ui, "source", "source", Item::Button { active: false, enabled: true }).clicked() {
+                    self.toggle_page_source(ui.ctx());
+                }
+            }
+            Set::None => {}
+        }
+        // A note on the right, e.g. a link that wasn't followed. Fades after 4 s.
+        if let Some((text, at)) = &self.notice {
+            if at.elapsed().as_secs_f32() < 4.0 {
+                let font = FontId::proportional(13.0);
+                let max_w = (rect.max.x - row.x - 24.0).max(0.0);
+                let galley = ui.painter().layout(text.clone(), font, Color32::from_gray(150), max_w);
+                let pos = Pos2::new(rect.max.x - 12.0 - galley.size().x, rect.center().y - galley.size().y / 2.0);
+                if galley.rows.len() == 1 {
+                    ui.painter().galley(pos, galley, Color32::from_gray(150));
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            } else {
+                self.notice = None;
+            }
+        }
+    }
+
+    fn zoom_stepper(&mut self, ui: &mut egui::Ui, row: &mut BarRow, s: &Settings) {
+        row.item(ui, "zoom-label", "zoom", Item::Label);
+        let label = actions::zoom_label(s.zoom_value());
+        let d = row.stepper(ui, "zoom", &label, s.zoom == 0, s.zoom + 1 == actions::ZOOMS.len());
+        if d != 0 {
+            self.change_zoom(d);
+        }
+    }
+
+    /// The converter row under the bar (v0.3). Spec: docs/converter.md.
     fn convert_panel(&mut self, ui: &mut egui::Ui, rect: Rect) -> f32 {
+        enum Do {
+            Nothing,
+            Start(convert::Target),
+            Cancel,
+            Show(PathBuf),
+            Clear,
+        }
         let h = 34.0;
         let r = Rect::from_min_size(rect.min, Vec2::new(rect.width(), h));
-        ui.painter().text(
-            r.left_center() + Vec2::new(12.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            "The converter isn't in this build yet. It arrives in v0.3.",
-            FontId::proportional(13.0),
-            Color32::from_gray(150),
-        );
+        let mut row = BarRow { x: r.min.x + 12.0, rect: r };
+        let mut action = Do::Nothing;
+        if let Some(job) = &self.convert_job {
+            let state = job.state();
+            let src = job.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let ext = job.target.ext();
+            match &state {
+                convert::State::Probing | convert::State::Running { .. } => {
+                    let pct = state.fraction().map(|f| format!("  {}%", (f * 100.0) as i32)).unwrap_or_default();
+                    row.item(ui, "conv-what", &format!("converting {src} to .{ext}{pct}"), Item::Label);
+                    if row.item(ui, "conv-cancel", "cancel", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Cancel;
+                    }
+                    // Progress as a white hairline filling the panel's bottom edge.
+                    if let Some(f) = state.fraction() {
+                        let x = r.min.x + r.width() * f;
+                        ui.painter().hline(r.min.x..=x, r.max.y - 1.0, egui::Stroke::new(2.0, Color32::WHITE));
+                    }
+                }
+                convert::State::Finished(p) => {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    row.item(ui, "conv-saved-l", "saved", Item::Label);
+                    row.item(ui, "conv-saved", &name, Item::Value);
+                    row.gap();
+                    if row.item(ui, "conv-show", "show in folder", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Show(p.clone());
+                    }
+                    if row.item(ui, "conv-done", "done", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Clear;
+                    }
+                }
+                convert::State::Failed(e) => {
+                    row.item(ui, "conv-err", &format!("couldn't convert {src} to .{ext}: {e}"), Item::Value);
+                    if row.item(ui, "conv-ok", "ok", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Clear;
+                    }
+                }
+                convert::State::Cancelled => {
+                    row.item(ui, "conv-x", "cancelled, nothing was saved", Item::Label);
+                    if row.item(ui, "conv-ok", "ok", Item::Button { active: false, enabled: true }).clicked() {
+                        action = Do::Clear;
+                    }
+                }
+            }
+        } else if self.is_media() && self.path.is_some() {
+            let has_video = self.player.as_ref().is_some_and(|p| {
+                let s = p.state.lock().unwrap();
+                s.loaded && s.has_video
+            });
+            row.item(ui, "conv-to", "to", Item::Label);
+            if has_video {
+                for &t in convert::VIDEO_TARGETS {
+                    let resp = row.item(ui, &format!("conv-{}", t.ext()), t.ext(), Item::Button { active: false, enabled: true });
+                    if resp.on_hover_text(t.describe()).clicked() {
+                        action = Do::Start(t);
+                    }
+                }
+                row.gap();
+                row.item(ui, "conv-audio", "audio only", Item::Label);
+            }
+            for &t in convert::AUDIO_TARGETS {
+                let resp = row.item(ui, &format!("conv-{}", t.ext()), t.ext(), Item::Button { active: false, enabled: true });
+                if resp.on_hover_text(t.describe()).clicked() {
+                    action = Do::Start(t);
+                }
+            }
+            row.gap();
+            row.item(ui, "conv-where", "saved next to the file", Item::Label);
+        } else {
+            row.item(ui, "conv-none", "pry converts audio and video. Other files get converters along with their viewers.", Item::Label);
+        }
         ui.painter().hline(r.x_range(), r.max.y - 0.5, egui::Stroke::new(1.0, Color32::from_gray(28)));
+        match action {
+            Do::Nothing => {}
+            Do::Start(t) => {
+                if let Some(src) = self.path.clone() {
+                    let c = ui.ctx().clone();
+                    self.convert_job = Some(convert::Job::start(
+                        &src,
+                        t,
+                        system::find_tool("ffmpeg.exe"),
+                        system::find_tool("ffprobe.exe"),
+                        move || c.request_repaint(),
+                    ));
+                }
+            }
+            Do::Cancel => {
+                if let Some(j) = &self.convert_job {
+                    j.cancel();
+                }
+            }
+            Do::Show(p) => convert::show_in_folder(&p),
+            Do::Clear => self.convert_job = None,
+        }
         h
     }
 
@@ -554,12 +1178,18 @@ impl App {
         let Some(b) = &mut self.bench else { return };
         b.frames += 1;
         if b.frames == 1 {
-            b.marks.push(("frame1_end", win::ms_since_process_start()));
+            // End of the first ui pass; the frame is presented right after.
+            let t = b.ms(Instant::now());
+            b.first_frame_ms = Some(t);
+            b.marks.push(("frame1_end", t));
         }
         ctx.request_repaint();
         let state = self.player.as_ref().map(|p| p.state.lock().unwrap().clone());
-        let play_ms = state.as_ref().and_then(|s| s.first_play).map(|t| b.ms(t));
-        let video_ms = state.as_ref().and_then(|s| s.first_video).map(|t| b.ms(t));
+        // Only media has audio and video times; a resident player keeps the
+        // last file's.
+        let media = matches!(self.content, Content::Media);
+        let play_ms = state.as_ref().and_then(|s| s.first_play).filter(|_| media).map(|t| b.ms(t));
+        let video_ms = state.as_ref().and_then(|s| s.first_video).filter(|_| media).map(|t| b.ms(t));
         let window_ms = b.window_ms.get().copied();
         let (view, detail) = match &self.content {
             Content::Empty => ("empty", None),
@@ -570,9 +1200,11 @@ impl App {
                 _ => ("media", None),
             },
             Content::View(v) => (if v.mode == Mode::Hex { "hex" } else { "text" }, v.banner.clone()),
+            Content::Page(_) => ("html", None),
         };
         let settled = match view {
             "loading" => false,
+            "html" => self.page_loaded,
             "video" => play_ms.is_some() && video_ms.is_some(),
             "audio" => play_ms.is_some(),
             "media" => self.player_error.is_some(),
@@ -582,16 +1214,25 @@ impl App {
             let num = |v: Option<f64>| v.map_or("null".to_string(), |v| format!("{v:.1}"));
             let text = |v: Option<String>| v.map_or("null".to_string(), |v| format!("{v:?}"));
             let marks: Vec<String> = b.marks.iter().map(|(k, v)| format!("\"{k}\": {v:.1}")).collect();
-            println!(
-                "{{\"window_ms\": {}, \"first_audio_ms\": {}, \"first_video_ms\": {}, \"view\": \"{}\", \"detail\": {}, \"marks\": {{{}}}}}",
+            let json = format!(
+                "{{\"mode\": \"{}\", \"window_ms\": {}, \"first_frame_ms\": {}, \"first_audio_ms\": {}, \"first_video_ms\": {}, \"view\": \"{}\", \"detail\": {}, \"marks\": {{{}}}}}",
+                if b.reply.is_some() { "warm" } else { "cold" },
                 num(window_ms),
+                num(b.first_frame_ms),
                 num(play_ms),
                 num(video_ms),
                 view,
                 text(detail.or(self.player_error.clone())),
                 marks.join(", ")
             );
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            match b.reply.take() {
+                // Warm: answer the launching process and stay resident.
+                Some(reply) => reply.send(&json),
+                None => {
+                    println!("{json}");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
             self.bench = None;
         }
     }
@@ -602,9 +1243,25 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 1.0]
     }
 
+    /// Runs every frame, and also while the window is hidden in the tray, so
+    /// launches and tray commands are handled either way.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_messages(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_messages(&ctx);
+        if self.hide_stage == 2 {
+            self.hide_stage = 0;
+            win::hide_window(self.hwnd);
+            win::set_transparent(self.hwnd, false);
+            self.warm_player(&ctx);
+        }
+        // The close button: to the tray when resident.
+        if self.resident_on && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.to_tray(&ctx);
+        }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(first) = dropped.into_iter().next() {
@@ -635,15 +1292,36 @@ impl eframe::App for App {
             Content::Empty => Self::empty_hint(ui, content),
             Content::Loading => {}
             Content::Media => self.media_ui(ui, content),
-            Content::View(v) => v.ui(ui, content),
+            Content::View(v) => {
+                v.zoom = self.settings.zoom_value();
+                v.set_hex_width(self.settings.hex_width);
+                v.ui(ui, content)
+            }
+            Content::Page(v) => {
+                v.set_zoom(self.settings.zoom_value() as f64);
+                let ppp = ctx.pixels_per_point();
+                let (x, y) = ((content.min.x * ppp).round() as i32, (content.min.y * ppp).round() as i32);
+                let (w, h) = ((content.width() * ppp).round() as i32, (content.height() * ppp).round() as i32);
+                v.place(x, y, w, h, true);
+            }
         }
         self.give_wid();
+        if self.pending_page.is_some() && win::is_visible(self.hwnd) {
+            if let Some((path, mhtml)) = self.pending_page.take() {
+                self.show_page(&ctx, &path, mhtml);
+            }
+        }
         self.place_video(&ctx, content);
         self.bench_tick(&ctx);
+        if self.hide_stage == 1 {
+            // This empty frame is what the window shows next time; hide on
+            // the next pass, once it has been presented.
+            self.hide_stage = 2;
+            ctx.request_repaint();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.wave = None;
-        self.player = None;
+        self.shutdown();
     }
 }

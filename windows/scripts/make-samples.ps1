@@ -157,6 +157,9 @@ $text = [ordered]@{
 foreach ($ext in $text.Keys) {
     Set-Content (Join-Path $out "sample.$ext") $text[$ext] -Encoding utf8
 }
+# MHTML: a page and its stylesheet in one file, as browsers save them.
+$mht = "MIME-Version: 1.0`r`nContent-Type: multipart/related; boundary=""b""`r`n`r`n--b`r`nContent-Type: text/html`r`nContent-Location: https://example.com/`r`n`r`n<link rel=stylesheet href=""https://example.com/s.css""><p>hi</p>`r`n--b`r`nContent-Type: text/css`r`nContent-Location: https://example.com/s.css`r`n`r`np{font-weight:700}`r`n--b--`r`n"
+foreach ($ext in "mht", "mhtml") { [IO.File]::WriteAllText((Join-Path $out "sample.$ext"), $mht) }
 foreach ($name in "Dockerfile", "Makefile", ".gitignore") {
     Set-Content (Join-Path $out $name) "# $name" -Encoding utf8
 }

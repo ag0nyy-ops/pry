@@ -3,9 +3,13 @@
 // chunks_exact reads clearer than as_chunks for byte pairs.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
+mod actions;
 mod app;
+mod convert;
 mod detect;
+mod html;
 mod mpv;
+mod resident;
 #[cfg_attr(not(test), allow(dead_code))]
 mod safepath;
 mod system;
@@ -19,12 +23,21 @@ use std::sync::{Arc, OnceLock};
 const USAGE: &str = "pry [file]
   --bench [file]   print window and first-audio timings as JSON, then exit
   --register       add pry to \"Open with\" for this user (defaults stay as they are)
-  --unregister     remove it again";
+  --unregister     remove it again
+  --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>
+                   convert next to the source (never overwrites), print progress, then exit
+  --tray           start hidden in the tray (resident mode, used at sign-in)
+  --bench-warm [file]
+                   time a hand-off to the resident pry, print JSON, then exit";
 
 pub struct Args {
     pub file: Option<PathBuf>,
     pub bench: bool,
     pub prestart: Option<Prestart>,
+    /// Set when this process is the resident pry for the session.
+    pub resident: Option<resident::Server>,
+    /// Start hidden in the tray (sign-in autostart).
+    pub tray: bool,
 }
 
 /// libmpv started from `main`, in parallel with window and GL setup, which
@@ -89,14 +102,69 @@ fn icon() -> eframe::egui::IconData {
     eframe::egui::IconData { rgba, width: N, height: N }
 }
 
+/// `pry --convert <file> <target>`: the converter without a window, for
+/// scripts and for testing. Returns the exit code.
+fn convert_cli(rest: &[std::ffi::OsString]) -> i32 {
+    let (Some(file), Some(target)) = (rest.first(), rest.get(1).and_then(|t| t.to_str())) else {
+        eprintln!("usage: pry --convert <file> <mp4|webm|mp3|m4a|opus|flac|wav>");
+        return 2;
+    };
+    let Some(target) = convert::Target::parse(target) else {
+        eprintln!("unknown target '{target}'. Use one of: mp4 webm mp3 m4a opus flac wav");
+        return 2;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = convert::Job::start(
+        std::path::Path::new(file),
+        target,
+        system::find_tool("ffmpeg.exe"),
+        system::find_tool("ffprobe.exe"),
+        move || {
+            let _ = tx.send(());
+        },
+    );
+    let mut last_pct = -1;
+    while rx.recv().is_ok() {
+        let s = job.state();
+        if let Some(f) = s.fraction() {
+            let pct = (f * 100.0) as i32;
+            if pct / 10 != last_pct / 10 {
+                println!("{pct}%");
+                last_pct = pct;
+            }
+        }
+        match s {
+            convert::State::Finished(p) => {
+                println!("saved {}", p.display());
+                return 0;
+            }
+            convert::State::Failed(e) => {
+                eprintln!("couldn't convert: {e}");
+                return 1;
+            }
+            convert::State::Cancelled => return 1,
+            _ => {}
+        }
+    }
+    1
+}
+
 fn main() {
     let started = std::time::Instant::now();
     let started_ms = win::ms_since_process_start();
 
-    let mut args = Args { file: None, bench: false, prestart: None };
-    for a in std::env::args_os().skip(1) {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if argv.first().is_some_and(|a| a == "--convert") {
+        attach_console();
+        std::process::exit(convert_cli(&argv[1..]));
+    }
+    let mut args = Args { file: None, bench: false, prestart: None, resident: None, tray: false };
+    let mut bench_warm = false;
+    for a in argv {
         match a.to_str() {
             Some("--bench") => args.bench = true,
+            Some("--bench-warm") => bench_warm = true,
+            Some("--tray") => args.tray = true,
             Some("--register") | Some("--unregister") => {
                 attach_console();
                 let res = if a == "--register" { system::register() } else { system::unregister() };
@@ -120,6 +188,45 @@ fn main() {
     if args.bench {
         attach_console();
     }
+
+    // Resident mode: hand the file to the pry already running, if there is
+    // one, before anything heavy happens in this process.
+    let request = |since: Option<u64>| resident::Request {
+        path: args.file.as_ref().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())),
+        bench_since: since,
+    };
+    if bench_warm {
+        attach_console();
+        match resident::hand_off(&request(Some(win::process_created_filetime())), 1000) {
+            resident::HandOff::Done(json) => println!("{json}"),
+            resident::HandOff::NoServer => {
+                eprintln!("no resident pry is running; start one with `pry --tray`");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // --bench always measures a cold start, and never stays resident.
+    if !args.bench && resident::enabled() {
+        let req = request(None);
+        if let resident::HandOff::Done(_) = resident::hand_off(&req, 0) {
+            return;
+        }
+        match resident::claim() {
+            resident::Claim::Server(s) => args.resident = Some(s),
+            // Another pry is becoming resident right now: give it the file.
+            resident::Claim::Busy => {
+                if let resident::HandOff::Done(_) = resident::hand_off(&req, 3000) {
+                    return;
+                }
+            }
+            resident::Claim::Unavailable => {}
+        }
+    }
+    if args.tray && args.resident.is_none() {
+        // Started at sign-in, but pry is already resident or turned off.
+        return;
+    }
     args.prestart = args.file.clone().map(prestart);
 
     let title = args
@@ -134,6 +241,8 @@ fn main() {
             .with_inner_size([960.0, 600.0])
             .with_min_inner_size([320.0, 200.0])
             .with_drag_and_drop(true)
+            // `--tray` (sign-in) starts hidden: window and GPU ready, nothing shown.
+            .with_visible(!args.tray)
             .with_icon(Arc::new(icon())),
         renderer: eframe::Renderer::Glow,
         ..Default::default()

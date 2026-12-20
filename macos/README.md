@@ -28,6 +28,42 @@ In the text and hex views, use the arrow keys, Page Up/Down, Home/End and Space 
 - **Text and hex.** The file is memory-mapped (`.mappedIfSafe`) and only the visible rows are drawn. Text lines get a sparse index (every 64th line start) built in the background. A 4 GB binary file opens with 131 MB resident.
 - **Errors.** A file that fails to play shows "Can't play this file." plus its hex dump. VLC reports no decode error, so a file that ends long before its length, or ends without ever showing time or video, counts as failed.
 
+## Spec: matching the Windows build
+
+The Windows build is ahead. These are what macOS needs to match it. The shared specs are in [`docs/`](../docs). This section lists only what's different on a Mac.
+
+### Quick actions
+
+Follow [docs/quick-actions.md](../docs/quick-actions.md). Keys use ⌘ where Windows uses Ctrl: ⌘L loop, ⌘= / ⌘- / ⌘0 zoom. `[` and `]` change speed, as on Windows. VLCKit stands in for mpv: `rate` for speed (0.5 to 2), `repeatMode` or a restart on end for loop.
+
+### HTML viewer (v0.2)
+
+Follow [docs/html-viewer.md](../docs/html-viewer.md), with WKWebView:
+
+- `WKWebpagePreferences.allowsContentJavaScript = false`, plus the same CSP header on every response.
+- A `WKURLSchemeHandler` for a `pry:` scheme answers requests from the page's folder (and MHTML parts). Remote loads are blocked by the CSP. A `WKContentRuleList` that blocks `http(s)` loads is a second layer, which Windows can't add as easily.
+- `WKWebsiteDataStore.nonPersistent()`.
+- `decidePolicyFor navigationAction`: allow only the `pry:` scheme. Anything else is cancelled, and the bar shows `link not followed`.
+- Create the web view only when a page opens, after the window is up (the same rule as `libPryMedia.dylib`).
+- ⌘W, ⌘E, ⌘H, ⌘] / ⌘[ and zoom must still reach pry while the page is first responder. Handle them in `performKeyEquivalent` before the web view sees them.
+
+### Converter (v0.3)
+
+Follow [docs/converter.md](../docs/converter.md). The macOS build already bundles an LGPL ffmpeg for the waveform, so it can use the same argument lists, with these differences:
+
+- H.264: `h264_videotoolbox` (Apple's encoder) in place of `h264_mf`. Use `-b:v` from the same formula, and no `-pix_fmt nv12` (VideoToolbox negotiates its own).
+- Check that the bundled LGPL build has `libmp3lame`, `libopus` and `libvpx-vp9`. If one is missing, hide that target rather than fail on click.
+- "show in folder" is `NSWorkspace.activateFileViewerSelecting`.
+- Spawn with `Process` and an arguments array, never `/bin/sh -c`.
+
+### Roadmap (same as Windows)
+
+The full list, with the decisions already made, is [windows/ROADMAP.md](../windows/ROADMAP.md). On a Mac:
+
+- **Resident mode** (built on Windows, spec in [docs/resident.md](../docs/resident.md)): macOS apps already stay running after their last window closes, and Launch Services routes Open With to the running instance (`application(_:open:)`), so no pipe is needed. Keep VLCKit and the Metal or GL context alive. Use a menu bar extra in place of the tray, with "Quit pry" and a setting to turn it off. Autostart through `SMAppService.mainApp`, off by default. Same target: under 50 ms to first frame, warm.
+- **v0.4 compressing:** zip, 7z (optional AES-256), tar, tar.gz, tar.xz, tar.zst, tar.bz2. "Compress with pry" as a Finder Quick Action or Services menu entry, not a system-wide default. rar stays extract-only.
+- **v0.7 code editor:** tree-sitter coloring, syntax errors only (no LSP, linting, extensions, autocomplete, file tree or tabs), find/replace, go to line, undo, atomic save (`FileManager.replaceItemAt`), read-only by default with ⌘⇧E to edit (⌘E stays convert). Files over 50 MB open read-only with no coloring. A rope buffer to match ropey.
+
 ## Building
 
 ```sh

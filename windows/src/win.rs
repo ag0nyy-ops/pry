@@ -194,3 +194,51 @@ pub fn ms_since_process_start() -> f64 {
     }
 }
 
+
+fn filetime_u64(f: FILETIME) -> u64 {
+    (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+}
+
+/// When Windows created this process, as a FILETIME (100 ns ticks).
+pub fn process_created_filetime() -> u64 {
+    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut a, mut b, mut c) = (z, z, z, z);
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut a, &mut b, &mut c) };
+    filetime_u64(created)
+}
+
+pub fn now_filetime() -> u64 {
+    let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(&mut now) };
+    filetime_u64(now)
+}
+
+/// Shows the main window and brings it forward. Called from the resident
+/// pipe thread: a hidden eframe window gets no frames, so it can't show
+/// itself.
+pub fn show_window(hwnd: isize) {
+    let hwnd = hwnd as HWND;
+    unsafe {
+        ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+        SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn hide_window(hwnd: isize) {
+    unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+}
+/// Fully transparent or back to normal. `--tray` starts transparent, since
+/// eframe shows the window after its first paint whatever we ask, and pry
+/// hides it again one frame later.
+pub fn set_transparent(hwnd: isize, on: bool) {
+    let hwnd = hwnd as HWND;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if on {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        }
+    }
+}
