@@ -10,6 +10,7 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Sense, Vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::actions::{self, Set, Settings};
 use crate::detect::{self, Kind};
 use crate::mpv::Player;
 use crate::viewer::{Mode, Source, Viewer};
@@ -57,7 +58,73 @@ pub struct App {
     wave_for: Option<PathBuf>,
     convert_open: bool,
     fullscreen: bool,
+    /// Loop, speed, zoom and hex width: the bar's quick actions.
+    settings: Settings,
     bench: Option<Bench>,
+}
+
+/// How a top-bar item looks and reacts.
+#[derive(Clone, Copy)]
+enum Item {
+    /// Plain grey text, not clickable.
+    Label,
+    /// Clickable text. `active` is drawn white, like an open panel.
+    Button { active: bool, enabled: bool },
+    /// A clickable value, brighter than a button at rest.
+    Value,
+}
+
+/// Lays out top-bar items left to right.
+struct BarRow {
+    x: f32,
+    rect: Rect,
+}
+
+impl BarRow {
+    const FONT: f32 = 14.0;
+
+    fn item(&mut self, ui: &mut egui::Ui, id: &str, text: &str, kind: Item) -> egui::Response {
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(Self::FONT), Color32::WHITE);
+        let w = galley.size().x;
+        // A few px of slack each side so small glyphs like "+" are easy to hit.
+        let hit = Rect::from_min_max(Pos2::new(self.x - 4.0, self.rect.min.y), Pos2::new(self.x + w + 4.0, self.rect.max.y));
+        let sense = match kind {
+            Item::Label | Item::Button { enabled: false, .. } => Sense::hover(),
+            _ => Sense::click(),
+        };
+        let resp = ui.interact(hit, ui.scope_id().with(("bar", id)), sense);
+        let color = match kind {
+            Item::Label => Color32::from_gray(120),
+            Item::Button { enabled: false, .. } => Color32::from_gray(70),
+            Item::Button { active, .. } if active || resp.hovered() => Color32::WHITE,
+            Item::Button { .. } => Color32::from_gray(150),
+            Item::Value if resp.hovered() => Color32::WHITE,
+            Item::Value => Color32::from_gray(225),
+        };
+        let pos = Pos2::new(self.x, self.rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley_with_override_text_color(pos, galley, color);
+        self.x += w + 7.0;
+        resp
+    }
+
+    fn gap(&mut self) {
+        self.x += 11.0;
+    }
+
+    /// "−  value  +": the ends step, the value resets.
+    fn stepper(&mut self, ui: &mut egui::Ui, id: &str, value: &str, at_min: bool, at_max: bool) -> i32 {
+        let mut out = 0;
+        if self.item(ui, &format!("{id}-"), "\u{2212}", Item::Button { active: false, enabled: !at_min }).clicked() {
+            out = -1;
+        }
+        if self.item(ui, &format!("{id}="), value, Item::Value).clicked() {
+            out = i32::MIN;
+        }
+        if self.item(ui, &format!("{id}+"), "+", Item::Button { active: false, enabled: !at_max }).clicked() {
+            out = 1;
+        }
+        out
+    }
 }
 
 struct Bench {
@@ -109,6 +176,8 @@ impl App {
         };
         win::style_main_window(hwnd);
         cc.egui_ctx.set_fonts(system_fonts());
+        // Ctrl+= and Ctrl+- zoom the text and hex views, not the whole UI.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::BLACK;
         visuals.window_fill = Color32::BLACK;
@@ -133,6 +202,7 @@ impl App {
             wave_for: None,
             convert_open: false,
             fullscreen: false,
+            settings: Settings::default(),
             bench: args.bench.then(|| Bench {
                 started,
                 started_ms,
@@ -287,7 +357,17 @@ impl App {
                 Msg::Player(res) => {
                     self.player_starting = false;
                     match res {
-                        Ok(p) => self.player = Some(p),
+                        Ok(p) => {
+                            // Anything set before mpv was up. At the defaults
+                            // this sends nothing, so first audio isn't touched.
+                            if self.settings.looping {
+                                p.set_loop(true);
+                            }
+                            if self.settings.speed != actions::SPEED_DEFAULT {
+                                p.set_speed(self.settings.speed_value());
+                            }
+                            self.player = Some(p);
+                        }
                         Err(e) => self.player_error = Some(e),
                     }
                 }
@@ -326,10 +406,38 @@ impl App {
         });
     }
 
-    fn toggle_loop(&self) {
+    fn toggle_loop(&mut self) {
+        self.settings.looping = !self.settings.looping;
         if let Some(p) = &self.player {
-            let on = !p.state.lock().unwrap().looping;
-            p.set_loop(on);
+            p.set_loop(self.settings.looping);
+        }
+    }
+
+    /// `delta` is a step, or `i32::MIN` to go back to 1x.
+    fn change_speed(&mut self, delta: i32) {
+        let moved = if delta == i32::MIN { self.settings.reset_speed() } else { self.settings.step_speed(delta) };
+        if let (true, Some(p)) = (moved, &self.player) {
+            p.set_speed(self.settings.speed_value());
+        }
+    }
+
+    /// `delta` is a step, or `i32::MIN` to go back to 100%.
+    fn change_zoom(&mut self, delta: i32) {
+        if delta == i32::MIN {
+            self.settings.reset_zoom();
+        } else {
+            self.settings.step_zoom(delta);
+        }
+    }
+
+    /// Which quick actions fit what's on screen. Hex follows the view, so a
+    /// text file switched to hex with Ctrl+H gets the hex actions.
+    fn action_set(&self) -> Set {
+        match &self.content {
+            Content::Media => Set::Media,
+            Content::View(v) if v.mode == Mode::Hex => Set::Hex,
+            Content::View(_) => Set::Text,
+            Content::Empty | Content::Loading => Set::None,
         }
     }
 
@@ -382,6 +490,29 @@ impl App {
         if pressed(Modifiers::NONE, Key::F10) {
             self.menu(ctx);
         }
+        if matches!(self.action_set(), Set::Text | Set::Hex) {
+            // Ctrl+= and Ctrl++ (Shift is ignored), plus the numpad keys.
+            if pressed(Modifiers::COMMAND, Key::Equals) || pressed(Modifiers::COMMAND, Key::Plus) {
+                self.change_zoom(1);
+            }
+            if pressed(Modifiers::COMMAND, Key::Minus) {
+                self.change_zoom(-1);
+            }
+            if pressed(Modifiers::COMMAND, Key::Num0) {
+                self.change_zoom(i32::MIN);
+            }
+        }
+        if self.is_media() {
+            if pressed(Modifiers::NONE, Key::OpenBracket) {
+                self.change_speed(-1);
+            }
+            if pressed(Modifiers::NONE, Key::CloseBracket) {
+                self.change_speed(1);
+            }
+            if pressed(Modifiers::NONE, Key::Backspace) {
+                self.change_speed(i32::MIN);
+            }
+        }
         if self.is_media() {
             if let Some(p) = &self.player {
                 if pressed(Modifiers::NONE, Key::Space) {
@@ -414,14 +545,8 @@ impl App {
         const CONVERT: u32 = 7;
         const QUIT: u32 = 8;
         let media = self.is_media() && self.player.is_some();
-        let (paused, looping) = self
-            .player
-            .as_ref()
-            .map(|p| {
-                let s = p.state.lock().unwrap();
-                (s.paused, s.looping)
-            })
-            .unwrap_or((false, false));
+        let paused = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().paused);
+        let looping = self.settings.looping;
         let view_mode = match &self.content {
             Content::View(v) => Some(v.mode),
             _ => None,
@@ -470,7 +595,58 @@ impl App {
         if resp.clicked() {
             self.convert_open = !self.convert_open;
         }
+        self.quick_actions(ui, Rect::from_min_max(Pos2::new(label_rect.max.x, rect.min.y), rect.max));
         ui.painter().hline(rect.x_range(), rect.max.y - 0.5, egui::Stroke::new(1.0, Color32::from_gray(28)));
+    }
+
+    /// The controls after `convert` that change with the open file. Spec:
+    /// docs/quick-actions.md.
+    fn quick_actions(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let set = self.action_set();
+        if set == Set::None {
+            return;
+        }
+        let sep_x = rect.min.x + 4.5;
+        ui.painter().vline(sep_x, (rect.center().y - 7.0)..=(rect.center().y + 7.0), egui::Stroke::new(1.0, Color32::from_gray(48)));
+        let mut row = BarRow { x: rect.min.x + 18.0, rect };
+        let s = self.settings.clone();
+        match set {
+            Set::Media => {
+                // Filled square = on, hollow = off, with the word next to it.
+                let looping = if s.looping { "\u{25A0} loop" } else { "\u{25A1} loop" };
+                if row.item(ui, "loop", looping, Item::Button { active: s.looping, enabled: true }).clicked() {
+                    self.toggle_loop();
+                }
+                row.gap();
+                row.item(ui, "speed-label", "speed", Item::Label);
+                let label = actions::speed_label(s.speed_value());
+                let d = row.stepper(ui, "speed", &label, s.speed == 0, s.speed + 1 == actions::SPEEDS.len());
+                if d != 0 {
+                    self.change_speed(d);
+                }
+            }
+            Set::Hex => {
+                row.item(ui, "bytes-label", "bytes", Item::Label);
+                for &w in actions::HEX_WIDTHS {
+                    if row.item(ui, &format!("w{w}"), &w.to_string(), Item::Button { active: s.hex_width == w, enabled: true }).clicked() {
+                        self.settings.hex_width = w;
+                    }
+                }
+                row.gap();
+                self.zoom_stepper(ui, &mut row, &s);
+            }
+            Set::Text => self.zoom_stepper(ui, &mut row, &s),
+            Set::None => {}
+        }
+    }
+
+    fn zoom_stepper(&mut self, ui: &mut egui::Ui, row: &mut BarRow, s: &Settings) {
+        row.item(ui, "zoom-label", "zoom", Item::Label);
+        let label = actions::zoom_label(s.zoom_value());
+        let d = row.stepper(ui, "zoom", &label, s.zoom == 0, s.zoom + 1 == actions::ZOOMS.len());
+        if d != 0 {
+            self.change_zoom(d);
+        }
     }
 
     fn convert_panel(&mut self, ui: &mut egui::Ui, rect: Rect) -> f32 {
@@ -635,7 +811,11 @@ impl eframe::App for App {
             Content::Empty => Self::empty_hint(ui, content),
             Content::Loading => {}
             Content::Media => self.media_ui(ui, content),
-            Content::View(v) => v.ui(ui, content),
+            Content::View(v) => {
+                v.zoom = self.settings.zoom_value();
+                v.set_hex_width(self.settings.hex_width);
+                v.ui(ui, content)
+            }
         }
         self.give_wid();
         self.place_video(&ctx, content);

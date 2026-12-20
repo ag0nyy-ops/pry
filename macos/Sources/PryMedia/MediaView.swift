@@ -47,6 +47,8 @@ import PryShared
         let media = VLCMedia(url: url)
         media.addOptions(["file-caching": 50])   // VLC's default 300 ms buffer delays first audio
         player.media = media
+        // At 1x nothing is sent, so first audio is untouched.
+        if host.rate != 1 { player.rate = host.rate }
         player.play()
         if audio { decide(video: false) }
     }
@@ -67,8 +69,10 @@ import PryShared
         atEnd = false
         playingSince = nil
         player.stop()
+        if host.rate != 1 { player.rate = host.rate }
         player.play()
     }
+    public func setRate(_ rate: Float) { player.rate = rate }
     public func volume(_ delta: Int32) { player.audio?.volume = max(0, min(200, (player.audio?.volume ?? 100) + delta)) }
 
     public func stop() {

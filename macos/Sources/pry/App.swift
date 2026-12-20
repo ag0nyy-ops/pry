@@ -31,8 +31,22 @@ struct PryApp: App {
                     Button("Volume Down") { viewer.media?.volume(-10) }.keyboardShortcut(.downArrow, modifiers: [])
                     Divider()
                     Toggle("Loop", isOn: $viewer.loop).keyboardShortcut("l")
+                    Button("Slower") { viewer.stepSpeed(-1) }.keyboardShortcut("[", modifiers: [])
+                        .disabled(!viewer.quick.canSlowDown)
+                    Button("Faster") { viewer.stepSpeed(1) }.keyboardShortcut("]", modifiers: [])
+                        .disabled(!viewer.quick.canSpeedUp)
+                    Button("Normal Speed") { viewer.resetSpeed() }.keyboardShortcut(.delete, modifiers: [])
                   }
                   .disabled(!viewer.isMedia)
+                }
+                // Zooms the file's rows, not the window. ⌘= works too (RowsView).
+                CommandGroup(after: .toolbar) {
+                  Group {
+                    Button("Zoom In") { viewer.stepZoom(1) }.keyboardShortcut("+").disabled(!viewer.quick.canZoomIn)
+                    Button("Zoom Out") { viewer.stepZoom(-1) }.keyboardShortcut("-").disabled(!viewer.quick.canZoomOut)
+                    Button("Actual Size") { viewer.resetZoom() }.keyboardShortcut("0")
+                  }
+                  .disabled(viewer.rows == nil)
                 }
             }
     }
@@ -79,8 +93,15 @@ final class Viewer: ObservableObject {
 
     @Published private(set) var url: URL?
     @Published private(set) var isMedia = false
-    @Published var loop = false
+    /// Quick action settings. They carry over to the next file in this window and are never saved.
+    @Published private(set) var quick = QuickActions() { didSet { quickBar.update(quick) } }
+    var loop: Bool {
+        get { quick.looping }
+        set { quick.looping = newValue }   // read by the player when a file ends
+    }
     private(set) var media: (NSView & MediaPlayer)?
+    @Published private(set) var rows: RowsView?
+    private let quickBar = QuickBar()
     private let host = Host()
 
     private var window: NSWindow!
@@ -124,6 +145,11 @@ final class Viewer: ObservableObject {
                                        y: (Self.barHeight - convert.frame.height) / 2)
         convert.autoresizingMask = [.minXMargin]
         bar.addSubview(convert)
+        // Quick actions, left of `convert` behind a thin divider. Spec: docs/quick-actions.md.
+        quickBar.trailing = convert.frame.minX - 4
+        quickBar.frame = NSRect(x: 0, y: 0, width: bar.bounds.width, height: Self.barHeight)
+        quickBar.autoresizingMask = [.width]
+        bar.addSubview(quickBar)
         root.addSubview(bar)
 
         w.contentView = root
@@ -137,6 +163,7 @@ final class Viewer: ObservableObject {
         generation += 1
         let gen = generation
         self.url = url
+        quickBar.show(.hidden)   // until the file's view is known
         window.title = url.lastPathComponent
         window.representedURL = url
         Bench.set("file", url.lastPathComponent)
@@ -163,8 +190,8 @@ final class Viewer: ObservableObject {
                     guard let engine else { return self.showError("The media engine is missing from this build.", url: url) }
                     self.host.onError = { if gen == self.generation { self.showError("Can't play this file.", url: url) } }
                     self.show(engine.make(url: url, audio: kind == .audio, host: self.host))
-                case .text: self.show(RowsView(url: url, hex: false))
-                case .binary: self.show(RowsView(url: url, hex: true))
+                case .text: self.show(self.makeRows(url: url, hex: false))
+                case .binary: self.show(self.makeRows(url: url, hex: true))
                 }
             }
         }
@@ -179,7 +206,7 @@ final class Viewer: ObservableObject {
         label.sizeToFit()
         v.addSubview(label)
         var rows: RowsView?
-        if let url { rows = RowsView(url: url, hex: true); v.addSubview(rows!) }
+        if let url { rows = makeRows(url: url, hex: true); v.addSubview(rows!) }
         show(v)
         let b = content.bounds, lh: CGFloat = 28
         label.frame = NSRect(x: 12, y: b.height - lh + 6, width: b.width - 24, height: 18)
@@ -194,6 +221,10 @@ final class Viewer: ObservableObject {
         shown?.removeFromSuperview()
         media = v as? NSView & MediaPlayer
         isMedia = media != nil
+        rows = v as? RowsView ?? v.subviews.lazy.compactMap { $0 as? RowsView }.first
+        let actions: QuickActions.Set
+        if isMedia { actions = .media } else if let rows { actions = rows.isHex ? .hex : .text } else { actions = .hidden }
+        quickBar.show(actions)
         v.frame = content.bounds
         v.autoresizingMask = [.width, .height]
         content.addSubview(v)
@@ -211,6 +242,26 @@ final class Viewer: ObservableObject {
         hint.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
         content.addSubview(hint)
         shown = hint
+    }
+
+    private func makeRows(url: URL, hex: Bool) -> RowsView {
+        RowsView(url: url, hex: hex, zoom: quick.zoomValue, hexWidth: quick.hexWidth)
+    }
+
+    // MARK: quick actions. Each applies on the spot; at the defaults nothing is sent.
+
+    func toggleLoop() { quick.looping.toggle() }
+
+    func stepSpeed(_ d: Int) { if quick.stepSpeed(d) { media?.setRate(quick.speedValue) } }
+    func resetSpeed() { if quick.resetSpeed() { media?.setRate(quick.speedValue) } }
+
+    func stepZoom(_ d: Int) { if quick.stepZoom(d) { rows?.zoom = quick.zoomValue } }
+    func resetZoom() { if quick.resetZoom() { rows?.zoom = quick.zoomValue } }
+
+    func setHexWidth(_ w: Int) {
+        guard w != quick.hexWidth else { return }
+        quick.hexWidth = w
+        rows?.setHexWidth(w)
     }
 
     func openPanel() {
@@ -254,12 +305,127 @@ enum MediaEngine {
 final class Host: NSObject, MediaHost {
     var onError: (() -> Void)?
     var loop: Bool { Viewer.shared.loop }
+    var rate: Float { Viewer.shared.quick.speedValue }
     func mediaFailed() { onError?() }
     var benchOn: Bool { Bench.on }
     func benchMark(_ key: String) { Bench.mark(key) }
     func benchSet(_ key: String, _ value: Any) { Bench.set(key, value) }
     func benchHas(_ key: String) -> Bool { Bench.has(key) }
     func benchFinish() { Bench.finish() }
+}
+
+/// The quick actions in the top bar: text only, grey at rest, white on hover.
+/// Right-aligned against `trailing`, with a thin divider before `convert`.
+final class QuickBar: NSView {
+    var trailing: CGFloat = 0
+    private var kind: QuickActions.Set = .hidden
+    private var state = QuickActions()
+
+    func show(_ s: QuickActions.Set) {
+        kind = s
+        rebuild()
+    }
+
+    func update(_ q: QuickActions) {
+        guard q != state else { return }
+        state = q
+        rebuild()
+    }
+
+    private func rebuild() {
+        subviews.forEach { $0.removeFromSuperview() }
+        let v = Viewer.shared, q = state
+        var items: [NSView] = []
+        func gap(_ w: CGFloat) { items.append(NSView(frame: NSRect(x: 0, y: 0, width: w, height: 1))) }
+        func zoom() {
+            items += [Self.label("zoom"),
+                      BarButton("−", enabled: q.canZoomOut) { v.stepZoom(-1) },
+                      BarButton(QuickActions.zoomLabel(q.zoomValue)) { v.resetZoom() },
+                      BarButton("+", enabled: q.canZoomIn) { v.stepZoom(1) }]
+        }
+        switch kind {
+        case .hidden: return
+        case .media:
+            // Hollow or filled square with the word: never colour alone.
+            items.append(BarButton(q.looping ? "■ loop" : "□ loop", lit: q.looping) { v.toggleLoop() })
+            gap(10)
+            items += [Self.label("speed"),
+                      BarButton("−", enabled: q.canSlowDown) { v.stepSpeed(-1) },
+                      BarButton(QuickActions.speedLabel(q.speedValue)) { v.resetSpeed() },
+                      BarButton("+", enabled: q.canSpeedUp) { v.stepSpeed(1) }]
+        case .text:
+            zoom()
+        case .hex:
+            items.append(Self.label("bytes"))
+            for w in QuickActions.hexWidths {
+                items.append(BarButton("\(w)", lit: w == q.hexWidth) { v.setHexWidth(w) })
+            }
+            gap(10)
+            zoom()
+        }
+        // Lay out right to left, ending at the divider.
+        let h = bounds.height
+        var x = trailing - 8
+        let divider = NSView(frame: NSRect(x: x, y: (h - 14) / 2, width: 1, height: 14))
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor(white: 0.3, alpha: 1).cgColor
+        divider.autoresizingMask = [.minXMargin]
+        addSubview(divider)
+        x -= 10
+        for item in items.reversed() {
+            (item as? NSControl)?.sizeToFit()
+            x -= item.frame.width
+            item.frame.origin = NSPoint(x: x, y: (h - item.frame.height) / 2)
+            item.autoresizingMask = [.minXMargin]
+            addSubview(item)
+            x -= 2
+        }
+    }
+
+    private static func label(_ s: String) -> NSTextField {
+        let l = NSTextField(labelWithString: s + " ")
+        l.font = .systemFont(ofSize: 12)
+        l.textColor = NSColor(white: 0.45, alpha: 1)
+        return l
+    }
+}
+
+/// A text button in the bar. `lit` keeps it white (the current choice).
+final class BarButton: NSButton {
+    private let onClick: () -> Void
+    private let lit: Bool
+    private var hovering = false { didSet { tint() } }
+    private var hoverArea: NSTrackingArea?
+
+    init(_ title: String, enabled: Bool = true, lit: Bool = false, _ onClick: @escaping () -> Void) {
+        self.onClick = onClick
+        self.lit = lit
+        super.init(frame: .zero)
+        self.title = title
+        isBordered = false
+        font = .systemFont(ofSize: 12)
+        isEnabled = enabled
+        target = self
+        action = #selector(clicked)
+        setAccessibilityLabel(title)
+        tint()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func clicked() { onClick() }
+
+    private func tint() {
+        contentTintColor = !isEnabled ? NSColor(white: 0.25, alpha: 1) : (lit || hovering) ? .white : .gray
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        hoverArea = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(hoverArea!)
+    }
+    override func mouseEntered(with e: NSEvent) { hovering = true }
+    override func mouseExited(with e: NSEvent) { hovering = false }
 }
 
 /// Root view that accepts dropped files.
