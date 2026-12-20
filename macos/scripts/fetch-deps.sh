@@ -2,14 +2,17 @@
 # pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
 #
 # Fetches third-party binaries into macos/Vendor (git-ignored, never committed):
-#   - VLCKit: official VideoLAN binary package, LGPL-2.1+
+#   - VLCKit: VideoLAN's VLCKit 3.7.3 built without its GPL modules (stream
+#     output, dmxmus) by macos/deps/build-vlckit.sh and published as a pry
+#     prerelease, so it is LGPL-2.1+ only. Apple Silicon (arm64).
 #   - ffmpeg + ffprobe: built from the official source tarball as an LGPL build
 #     (no --enable-gpl, no --enable-nonfree, no external libraries)
 # Pinned versions and checksums. See macos/THIRD_PARTY.md.
 set -eu
 
-VLCKIT_URL="https://download.videolan.org/pub/cocoapods/prod/VLCKit-3.7.3-319ed2c0-79128878.tar.xz"
-VLCKIT_SHA="019afdae4e2e2d0f3ac325fac8f7ba0af25dca70b9d157df7d60db88e0be8e5d"
+DEPS_TAG="${DEPS_TAG:-deps-macos-2026.12.07}"
+VLCKIT_URL="https://github.com/ag0nyy-ops/pry/releases/download/$DEPS_TAG/VLCKit-lgpl-macos-arm64.zip"
+VLCKIT_SHA="3f13f46a4f43edbfe6aef59dce8285101462d18639650681908c4f52a30c6d9e"
 FFMPEG_VER="9.1"
 FFMPEG_URL="https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VER.tar.xz"
 FFMPEG_SHA="1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
@@ -27,12 +30,15 @@ fetch() { # url sha out
   fi
 }
 
-if [ ! -d "$V/VLCKit.xcframework" ]; then
-  fetch "$VLCKIT_URL" "$VLCKIT_SHA" "$DL/vlckit.tar.xz"
-  rm -rf "$DL/vlckit" && mkdir -p "$DL/vlckit"
-  tar -xf "$DL/vlckit.tar.xz" -C "$DL/vlckit"
-  mv "$DL/vlckit/VLCKit - binary package/VLCKit.xcframework" "$V/"
-  cp "$DL/vlckit/VLCKit - binary package/COPYING.txt" "$V/VLCKit-COPYING.txt"
+# BUILDINFO names the build, so an older VLCKit in Vendor (such as VideoLAN's
+# official package, which still has GPL modules) is replaced.
+if ! grep -qs "$VLCKIT_SHA" "$V/VLCKit-BUILDINFO.txt"; then
+  fetch "$VLCKIT_URL" "$VLCKIT_SHA" "$DL/vlckit.zip"
+  rm -rf "$DL/vlckit" "$V/VLCKit.xcframework" && mkdir -p "$DL/vlckit"
+  ditto -x -k "$DL/vlckit.zip" "$DL/vlckit"
+  mv "$DL/vlckit/VLCKit.xcframework" "$V/"
+  cp "$DL/vlckit/COPYING.txt" "$V/VLCKit-COPYING.txt"
+  { cat "$DL/vlckit/BUILDINFO.txt"; echo "zip sha256: $VLCKIT_SHA"; } > "$V/VLCKit-BUILDINFO.txt"
   rm -rf "$DL/vlckit"
 fi
 

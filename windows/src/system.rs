@@ -75,14 +75,21 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Every extension pry offers itself for in "Open with". The list matches
-/// what v0.1 actually opens well: media, text and code.
+/// what pry actually opens well: media, text and code, pages (v0.2) and
+/// images (v0.4).
 pub const OPEN_WITH: &[&str] = &[
     "ogg", "oga", "opus", "spx", "mka", "weba", "wma", "ape", "wv", "tta", "tak", "mpc", "ac3", "eac3", "dts", "amr",
     "dsf", "dff", "mod", "xm", "s3m", "it", "mp3", "wav", "flac", "aac", "m4a", "m4b", "aif", "aiff", "caf", "au",
     "mkv", "mk3d", "webm", "avi", "flv", "f4v", "wmv", "asf", "ogv", "ogm", "vob", "mpg", "mpeg", "m2v", "m2ts", "mts",
     "ts", "rm", "rmvb", "divx", "mxf", "nut", "ivf", "y4m", "dv", "wtv", "nsv", "amv", "mp4", "m4v", "mov", "3gp",
     "3g2", "txt", "md", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
-    "srt", "ass", "ssa", "vtt",
+    "srt", "ass", "ssa", "vtt", "html", "htm", "xhtml", "svg", "mht", "mhtml",
+    // Images (v0.4). heic, avif, jxl and raw need their Windows codecs.
+    "png", "apng", "jpg", "jpeg", "jfif", "gif", "bmp", "dib", "tif", "tiff", "webp", "ico", "avif", "heic", "heif", "jxl",
+    "tga", "hdr", "exr", "qoi", "pbm", "pgm", "ppm", "pnm", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+    // Archives (v0.4) and documents (v0.5).
+    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "cab", "iso", "cbz", "cbr", "cb7",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "epub",
 ];
 
 const APP_KEY: &str = r"Software\Classes\Applications\pry.exe";
@@ -110,9 +117,22 @@ pub fn register() -> std::io::Result<()> {
         let (k, _) = hkcu.create_subkey(format!(r"Software\Classes\.{ext}\OpenWithProgids"))?;
         k.set_value("pry.file", &"")?;
     }
+    // "Compress with pry" on files and folders (v0.4). Explorer runs it once
+    // per selected item; the resident pry gathers them into one archive.
+    for class in COMPRESS_CLASSES {
+        let (verb, _) = hkcu.create_subkey(format!(r"Software\Classes\{class}\shell\{COMPRESS_VERB}"))?;
+        verb.set_value("MUIVerb", &"Compress with pry")?;
+        verb.set_value("Icon", &format!("\"{}\",0", exe.display()))?;
+        let (c, _) = verb.create_subkey("command")?;
+        c.set_value("", &format!("\"{}\" --compress \"%1\"", exe.display()))?;
+    }
     notify_shell();
     Ok(())
 }
+
+const COMPRESS_VERB: &str = "pry.compress";
+/// Every file, and folders. HKCU only.
+const COMPRESS_CLASSES: &[&str] = &["*", "Directory"];
 
 pub fn unregister() -> std::io::Result<()> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
@@ -120,6 +140,11 @@ pub fn unregister() -> std::io::Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(APP_KEY);
     let _ = hkcu.delete_subkey_all(r"Software\Classes\pry.file");
+    for class in COMPRESS_CLASSES {
+        let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{class}\shell\{COMPRESS_VERB}"));
+    }
+    // Resident-mode settings and the sign-in entry, if pry made one.
+    crate::resident::forget();
     for ext in OPEN_WITH {
         if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"Software\Classes\.{ext}\OpenWithProgids"), KEY_ALL_ACCESS) {
             let _ = k.delete_value("pry.file");
@@ -141,6 +166,14 @@ fn notify_shell() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_are_offered_in_open_with() {
+        // Regression: each new viewer must also be offered in Open with; the image viewer first shipped without it.
+        for ext in ["png", "jpg", "jpeg", "gif", "webp", "heic", "avif", "bmp", "tiff", "zip", "7z", "rar", "tar", "gz", "pdf", "docx", "xlsx", "pptx", "odt", "epub", "rtf", "doc"] {
+            assert!(OPEN_WITH.contains(&ext), "{ext} missing from Open with");
+        }
+    }
 
     #[test]
     fn natural_order() {
