@@ -44,6 +44,8 @@ jobs:
 
       - name: Open every sample
         run: scripts/check-formats.py
+        env:
+          PRY_VOUT: dummy
 
       - name: Bench (flags regressions as warnings)
         run: scripts/bench.py
