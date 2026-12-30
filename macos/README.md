@@ -8,12 +8,16 @@ pry is a Swift app (SwiftUI `App` plus AppKit views) and is unsandboxed. It decl
 
 Open a file from Finder (Open With → pry), drag it onto the window, or press ⌘O. The bar holds `convert` (disabled until v0.3) and, left of it, quick actions for what's open: loop and speed for audio and video, zoom for text, bytes per row and zoom for hex. They carry over to the next file in the window and aren't saved. Spec: [docs/quick-actions.md](../docs/quick-actions.md).
 
+Any file opens. Audio and video get a player with a scrubber and a chop tool ([docs/timeline.md](../docs/timeline.md)). Text and code, including `.env` and dotfiles, open in an editor ([docs/editor.md](../docs/editor.md)). Pictures, PDFs and documents use macOS's own preview, and everything else shows as hex with its size and date.
+
 | Key | Action |
 |-----|--------|
 | Space | play / pause |
 | ← / → | back / forward 5 seconds |
 | ↑ / ↓ | volume |
 | ⌘L | loop |
+| I / O, ⌘⇧S | mark a clip's start and end, save it |
+| ⌘⇧E, ⌘S, ⌘F | edit a text file, save it, find |
 | [ / ] / Delete | slower / faster / back to 1x |
 | ⌘+ (or ⌘=) / ⌘- / ⌘0 | zoom text and hex in / out / back to 100% |
 | ⌘] / ⌘[ | next / previous file in the folder |

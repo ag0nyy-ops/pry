@@ -37,6 +37,10 @@ const VIDEO: Kind = Kind::Media { audio_hint: false };
 
 pub fn detect(head: &[u8], ext: &str) -> Detected {
     let ext = ext.to_ascii_lowercase();
+    // A source file that starts with "BM", "ID3" or "MZ" is still source.
+    if is_code_ext(&ext) && !head.is_empty() && looks_like_text(head) {
+        return Detected { kind: Kind::Text, name: "text" };
+    }
     if let Some(found) = by_magic(head) {
         return as_image(found);
     }
@@ -52,7 +56,21 @@ pub fn detect(head: &[u8], ext: &str) -> Detected {
     if let Some(found) = by_extension(&ext) {
         return found;
     }
+    if crate::text::looks_like_legacy(head) {
+        return Detected { kind: Kind::Text, name: "text" };
+    }
     Detected { kind: Kind::Unknown, name: "binary" }
+}
+
+/// Extensions that are only ever source, config or plain text.
+fn is_code_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt" | "md" | "log" | "csv" | "tsv" | "json" | "jsonl" | "jsonc" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "env" | "properties"
+            | "rs" | "swift" | "py" | "pyw" | "js" | "mjs" | "cjs" | "jsx" | "tsx" | "css" | "scss" | "java" | "kt" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs"
+            | "go" | "rb" | "php" | "pl" | "lua" | "r" | "dart" | "zig" | "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd" | "sql" | "diff" | "patch" | "lock"
+            | "vue" | "svelte" | "gradle" | "cmake"
+    )
 }
 
 fn at(head: &[u8], off: usize, sig: &[u8]) -> bool {
@@ -481,6 +499,15 @@ mod tests {
         assert!(!looks_like_text(&[0, 1, 2, 3, 4, 5]));
         assert!(!looks_like_text(&[0xC3, 0x28, b'a', b'b', b'c', b'd']));
         assert_eq!(kind(b"", "bin"), Kind::Text);
+    }
+
+    #[test]
+    fn source_and_old_text_are_text() {
+        assert_eq!(kind(b"BM notes for Monday\r\n", "txt"), Kind::Text);
+        assert_eq!(kind(b"ID3 tags, explained\n", "md"), Kind::Text);
+        assert_eq!(kind(b"MZ_PATH=/x\n", "env"), Kind::Text);
+        // Windows-1252, not UTF-8.
+        assert_eq!(kind(b"caf\xE9 cr\xE8me\r\n", ""), Kind::Text);
     }
 
     #[test]

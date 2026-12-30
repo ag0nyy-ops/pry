@@ -10,6 +10,8 @@ import PryShared
     private let url: URL
     private let video = VLCVideoView()
     private let wave = WaveformView()
+    private let timeline = TimelineView()
+    private var chop: Process?
     private let player: VLCMediaPlayer
     private var decided = false
     private var peaksStarted = false
@@ -32,16 +34,15 @@ import PryShared
         host.benchMark("media_ms")
         player = VLCMediaPlayer(videoView: video)
         super.init(frame: .zero)
-        for v in [video, wave] as [NSView] {
-            v.frame = bounds
-            v.autoresizingMask = [.width, .height]
-            addSubview(v)
-        }
+        for v in [video, wave, timeline] as [NSView] { addSubview(v) }
         video.backColor = .black
         video.fillScreen = false
         video.isHidden = audio
         wave.isHidden = !audio
-        wave.onSeek = { [weak self] f in self?.userSeeked = true; self?.player.position = Float(f) }
+        wave.onSeek = { [weak self] f in self?.seek(f) }
+        timeline.onSeek = { [weak self] f in self?.seek(f) }
+        timeline.onToggle = { [weak self] in self?.togglePlay() }
+        timeline.onSave = { [weak self] start, end, exact in self?.cut(start: start, end: end, exact: exact) }
 
         player.delegate = self
         let media = VLCMedia(url: url)
@@ -54,17 +55,45 @@ import PryShared
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    public override func setFrameSize(_ s: NSSize) {
+        super.setFrameSize(s)
+        needsLayout = true
+    }
+
+    public override func layout() {
+        super.layout()
+        let h = TimelineView.height
+        timeline.frame = NSRect(x: 0, y: 0, width: bounds.width, height: h)
+        video.frame = NSRect(x: 0, y: h, width: bounds.width, height: max(0, bounds.height - h))
+        wave.frame = video.frame
+    }
+
     // MARK: controls
 
     public func togglePlay() {
-        if player.isPlaying { userPaused = true; player.pause(); return }
+        if player.isPlaying { userPaused = true; timeline.playing = false; player.pause(); return }
         userPaused = false
+        timeline.playing = true
         if atEnd { restart() } else { player.play() }
     }
     public func jump(_ seconds: Int32) {
         userSeeked = true
         seconds < 0 ? player.jumpBackward(-seconds) : player.jumpForward(seconds)
     }
+    private func seek(_ fraction: Double) {
+        userSeeked = true
+        wave.position = fraction
+        timeline.position = fraction * timeline.duration
+        if atEnd {
+            restart()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.player.position = Float(fraction) }
+        } else {
+            player.position = Float(fraction)
+        }
+    }
+    public func markIn() { timeline.markStart() }
+    public func markOut() { timeline.markEnd() }
+    public func saveClip() { timeline.saveClip() }
     private func restart() {
         atEnd = false
         playingSince = nil
@@ -80,11 +109,13 @@ import PryShared
         player.delegate = nil
         player.stop()
         ffmpeg?.terminate()
+        chop?.terminate()
     }
 
     // MARK: VLCMediaPlayerDelegate (main thread)
 
     public func mediaPlayerStateChanged(_ n: Notification) {
+        timeline.playing = player.state == .playing || player.state == .buffering || player.state == .opening
         if player.state == .playing {
             playingSince = playingSince ?? Date()
             host.benchMark("playing_ms")
@@ -125,8 +156,9 @@ import PryShared
             if player.hasVideoOut { decide(video: true) } else if ms > 1000 { decide(video: false) }
         }
         let len = Int(player.media?.length.intValue ?? 0)
-        if len > 0 { wave.durationMs = len }
+        if len > 0 { wave.durationMs = len; timeline.duration = Double(len) / 1000 }
         wave.position = Double(player.position)
+        timeline.position = Double(ms) / 1000
         benchDoneIfReady()
     }
 
@@ -136,6 +168,7 @@ import PryShared
         if hasVideo { advanced = true }
         video.isHidden = !hasVideo
         wave.isHidden = hasVideo
+        timeline.hasVideo = hasVideo
         host.benchSet("video", hasVideo)
         if hasVideo { host.benchSet("subtitle_tracks", Int(player.numberOfSubtitlesTracks)) }
         if hasVideo { host.benchMark("first_frame_ms") } else if player.time.intValue > 0 { startPeaks() }
@@ -149,6 +182,56 @@ import PryShared
             else { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.host.benchFinish() } }
         } else if host.benchHas("peaks_ms") && (host.benchHas("vlc_time_ms") || host.benchHas("first_audio_ms")) {
             host.benchFinish()
+        }
+    }
+
+    // MARK: chop
+
+    /// Saves start..end as "name clip.ext" next to the file. The source is only
+    /// read. If its container can't take a stream copy, the clip goes into mkv.
+    private func cut(start: Double, end: Double, exact: Bool) {
+        let exe = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ffmpeg")
+        guard FileManager.default.isExecutableFile(atPath: exe.path) else { timeline.note = "ffmpeg is missing from this build"; return }
+        let source = url, dir = source.deletingLastPathComponent()
+        let stem = source.deletingPathExtension().lastPathComponent + " clip"
+        let ext = exact ? "mp4" : (source.pathExtension.isEmpty ? "mkv" : source.pathExtension)
+        timeline.busy = true
+        timeline.saved = nil
+        timeline.note = "saving clip…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var failure = ""
+            var result: URL?
+            let tries = !exact && ext.lowercased() != "mkv" ? [ext, "mkv"] : [ext]
+            for ext in tries {
+                // The temp name ends in the real extension: that's how ffmpeg picks the container.
+                let tmp = dir.appendingPathComponent(".\(stem).pry-\(ProcessInfo.processInfo.processIdentifier).part.\(ext)")
+                try? FileManager.default.removeItem(at: tmp)
+                let p = Process()
+                p.executableURL = exe
+                p.arguments = Clip.arguments(input: source, output: tmp, start: start, length: end - start, exact: exact)   // never a shell string
+                let err = Pipe()
+                p.standardError = err
+                p.standardOutput = FileHandle.nullDevice
+                do { try p.run() } catch { failure = error.localizedDescription; break }
+                DispatchQueue.main.sync { if self?.stopped != false { p.terminate() } else { self?.chop = p } }
+                let said = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                p.waitUntilExit()
+                if p.terminationStatus == 0 {
+                    let out = Clip.unusedURL(in: dir, stem: stem, ext: ext)
+                    do { try FileManager.default.moveItem(at: tmp, to: out); result = out } catch { failure = error.localizedDescription }
+                } else if failure.isEmpty {
+                    failure = said.split(separator: "\n").last.map(String.init) ?? "ffmpeg stopped"
+                }
+                try? FileManager.default.removeItem(at: tmp)
+                if result != nil { break }
+                if DispatchQueue.main.sync(execute: { self?.stopped != false }) { return }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.timeline.busy = false
+                self.timeline.saved = result
+                self.timeline.note = result.map { "saved \($0.lastPathComponent)" } ?? "couldn't save the clip: \(failure)"
+            }
         }
     }
 

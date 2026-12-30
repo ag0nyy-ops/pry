@@ -2,6 +2,9 @@
 //! The code editor (v0.7). Spec: docs/editor.md.
 //!
 //! - A ropey buffer; files over 50 MB stay in the read-only text view.
+//! - Saved in the encoding it was opened in (UTF-8, UTF-16, Windows-1252),
+//!   with its line endings. Anything that isn't text is read-only.
+//! - .env, ini-style and dotfiles get simple key and comment shading.
 //! - Read-only until Ctrl+Shift+E (Ctrl+E stays convert).
 //! - tree-sitter for shading and syntax errors only: no LSP, linting,
 //!   extensions, autocomplete, file tree or tabs.
@@ -17,6 +20,8 @@ use std::sync::mpsc::{channel, Receiver};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextFormat, Vec2};
 use ropey::Rope;
 use tree_sitter::{InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
+
+use crate::text::{self, Encoding};
 
 /// Bigger files open in the plain read-only view, without shading.
 pub const MAX_EDIT_BYTES: u64 = 50 << 20;
@@ -147,6 +152,61 @@ pub fn shade_for(capture: &str) -> Shade {
     }
 }
 
+/// Line-based shading for config files that have no tree-sitter grammar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Plain {
+    /// .env files: `KEY=value`, `#` comments.
+    Env,
+    /// ini, cfg, properties, .gitconfig and friends.
+    Conf,
+}
+
+impl Plain {
+    pub fn label(self) -> &'static str {
+        match self {
+            Plain::Env => "env",
+            Plain::Conf => "config",
+        }
+    }
+
+    /// Spans for one line, as byte offsets within it. Only shading: the text
+    /// is never parsed or kept anywhere.
+    fn spans(self, line: &str) -> Vec<(usize, usize, Shade)> {
+        let t = line.trim_start();
+        let lead = line.len() - t.len();
+        let end = line.trim_end_matches(['\r', '\n']).len();
+        if t.starts_with('#') || (self == Plain::Conf && t.starts_with(';')) {
+            return vec![(lead, end, shade_for("comment"))];
+        }
+        if self == Plain::Conf && t.starts_with('[') {
+            return vec![(lead, end, shade_for("keyword"))];
+        }
+        let Some(eq) = line.find('=') else { return Vec::new() };
+        vec![(lead, eq, shade_for("type")), (eq, eq + 1, shade_for("operator")), (eq + 1, end.max(eq + 1), shade_for("string"))]
+    }
+}
+
+/// Picks shading from the file's name: dotfiles have no extension to go by.
+pub fn kind_of(path: &Path) -> (Option<Lang>, Option<Plain>) {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if name == ".env" || name.starts_with(".env.") || ext == "env" {
+        return (None, Some(Plain::Env));
+    }
+    match name.as_str() {
+        ".bashrc" | ".bash_profile" | ".bash_aliases" | ".profile" | ".zshrc" | ".zprofile" | ".zshenv" => return (Some(Lang::Bash), None),
+        "gemfile" | "rakefile" | "podfile" | "brewfile" => return (Some(Lang::Ruby), None),
+        "cargo.lock" | "pipfile" => return (Some(Lang::Toml), None),
+        ".babelrc" | ".eslintrc" | ".prettierrc" => return (Some(Lang::Json), None),
+        ".gitignore" | ".dockerignore" | ".gitattributes" | ".gitconfig" | ".npmrc" | ".editorconfig" | "dockerfile" | "makefile" => return (None, Some(Plain::Conf)),
+        _ => {}
+    }
+    if matches!(ext.as_str(), "ini" | "cfg" | "conf" | "properties") {
+        return (None, Some(Plain::Conf));
+    }
+    (Lang::from_ext(&ext), None)
+}
+
 struct Syntax {
     lang: Lang,
     parser: Parser,
@@ -239,7 +299,8 @@ pub struct Editor {
     /// Editing is switched on (Ctrl+Shift+E).
     pub editing: bool,
     pub dirty: bool,
-    bom: bool,
+    encoding: Encoding,
+    plain: Option<Plain>,
     newline: &'static str,
     cursor: usize,
     anchor: Option<usize>,
@@ -262,16 +323,16 @@ pub struct Editor {
 impl Editor {
     pub fn open(path: &Path) -> Result<Editor, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        Ok(Editor::from_bytes(path, &bytes, Lang::from_ext(&ext)))
+        let (lang, plain) = kind_of(path);
+        let mut e = Editor::from_bytes(path, &bytes, lang);
+        e.plain = plain;
+        Ok(e)
     }
 
     pub fn from_bytes(path: &Path, bytes: &[u8], lang: Option<Lang>) -> Editor {
-        let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        let body = if bom { &bytes[3..] } else { bytes };
-        let (text, editable, message) = match std::str::from_utf8(body) {
-            Ok(s) => (s.to_string(), true, None),
-            Err(_) => (String::from_utf8_lossy(body).into_owned(), false, Some("not UTF-8, so read-only".to_string())),
+        let (text, encoding, editable, message) = match text::decode(bytes) {
+            Some((s, enc)) => (s, enc, true, None),
+            None => (String::from_utf8_lossy(bytes).into_owned(), Encoding::Utf8, false, Some("not a text encoding pry can write, so read-only".to_string())),
         };
         let crlf = text.matches("\r\n").count();
         let lf = text.matches('\n').count();
@@ -283,7 +344,8 @@ impl Editor {
             editable,
             editing: false,
             dirty: false,
-            bom,
+            encoding,
+            plain: None,
             newline,
             cursor: 0,
             anchor: None,
@@ -438,22 +500,28 @@ impl Editor {
     /// ReplaceFileW (which keeps the original's ACL and attributes); a new
     /// file is renamed into place.
     pub fn save(&mut self) -> Result<(), String> {
-        let dir = self.path.parent().ok_or("the file has no folder")?;
-        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = dir.join(format!(".{name}.pry-{}.tmp", std::process::id()));
+        if !self.editable {
+            return Err("this file is read-only here".into());
+        }
+        // Save through a symlink, not over it.
+        let target = match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(&self.path).map_err(|e| e.to_string())?,
+            _ => self.path.clone(),
+        };
+        let bytes = text::encode(self.rope.chunks(), self.encoding)?;
+        let dir = target.parent().ok_or("the file has no folder")?;
+        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = dir.join(temp_name(&name));
         {
             use std::io::Write;
-            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("couldn't write next to the file: {e}"))?);
-            if self.bom {
-                f.write_all(&[0xEF, 0xBB, 0xBF]).map_err(|e| e.to_string())?;
+            let mut f = std::fs::File::create(&tmp).map_err(|e| format!("couldn't write next to the file: {e}"))?;
+            if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
             }
-            for chunk in self.rope.chunks() {
-                f.write_all(chunk.as_bytes()).map_err(|e| e.to_string())?;
-            }
-            let file = f.into_inner().map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
         }
-        let res = if self.path.exists() { replace_file(&self.path, &tmp) } else { std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string()) };
+        let res = if target.exists() { replace_file(&target, &tmp) } else { std::fs::rename(&tmp, &target).map_err(|e| e.to_string()) };
         if let Err(e) = res {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
@@ -604,6 +672,9 @@ impl Editor {
         let edit = self.editing && self.editable;
         for ev in events {
             match ev {
+                egui::Event::Text(_) if !edit => {
+                    self.message = Some(if self.editable { "press edit to type" } else { "read-only" }.into());
+                }
                 egui::Event::Text(t) if edit => {
                     let r = self.selection().unwrap_or(self.cursor..self.cursor);
                     self.replace(r, &t, true);
@@ -769,6 +840,20 @@ impl Editor {
     /// Shades for the visible byte range: (start, end, shade), later ones
     /// drawn over earlier ones.
     fn spans(&self, range: Range<usize>) -> Vec<(usize, usize, Shade)> {
+        if let Some(p) = self.plain {
+            let mut out = Vec::new();
+            let mut l = self.rope.byte_to_line(range.start);
+            while l < self.rope.len_lines() {
+                let start = self.rope.line_to_byte(l);
+                if start >= range.end {
+                    break;
+                }
+                let line: String = self.rope.line(l).chars().take(MAX_LINE_CHARS).collect();
+                out.extend(p.spans(&line).into_iter().map(|(a, b, s)| (start + a, start + b, s)));
+                l += 1;
+            }
+            return out;
+        }
         let Some(s) = &self.syntax else { return Vec::new() };
         let (Some(tree), Some(q)) = (&s.tree, &s.query) else { return Vec::new() };
         let rope = &self.rope;
@@ -940,6 +1025,15 @@ impl Editor {
                 _ => status.push_str(" · no syntax errors"),
             }
         }
+        if let Some(p) = self.plain {
+            status.push_str(&format!(" · {}", p.label()));
+        }
+        if let Some(enc) = self.encoding.label() {
+            status.push_str(&format!(" · {enc}"));
+        }
+        if self.newline == "\r\n" {
+            status.push_str(" · crlf");
+        }
         status.push_str(match (self.editing, self.dirty) {
             (true, true) => " · editing, unsaved",
             (true, false) => " · editing",
@@ -1062,6 +1156,13 @@ impl Editor {
     }
 }
 
+/// The temp file's name. A dotfile keeps its own name in front, so a
+/// leftover `.env.pry-1.tmp` still matches a `.env*` ignore rule.
+fn temp_name(name: &str) -> String {
+    let dot = if name.starts_with('.') { "" } else { "." };
+    format!("{dot}{name}.pry-{}.tmp", std::process::id())
+}
+
 /// ReplaceFileW: swaps `tmp` in for `target`, keeping target's ACL,
 /// attributes and creation time.
 fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
@@ -1142,7 +1243,7 @@ mod tests {
         e.cursor = 5;
         e.key(Key::Backspace, Modifiers::NONE, 20, false);
         assert_eq!(e.text(), "hello");
-        let mut bad = Editor::from_bytes(Path::new("x.txt"), b"\xff\xfe\x00bad", None);
+        let mut bad = Editor::from_bytes(Path::new("x.bin"), b"\x01\x00\x02\xff", None);
         bad.toggle_editing();
         assert!(!bad.editing && !bad.editable);
     }
@@ -1187,6 +1288,48 @@ mod tests {
         for l in [Lang::Rust, Lang::Python, Lang::JavaScript, Lang::TypeScript, Lang::Tsx, Lang::Json, Lang::C, Lang::Cpp, Lang::Go, Lang::Java, Lang::CSharp, Lang::Html, Lang::Css, Lang::Bash, Lang::Toml, Lang::Yaml, Lang::Ruby, Lang::Lua] {
             assert!(Query::new(&l.language(), &l.query()).is_ok(), "{l:?} query doesn't compile");
         }
+    }
+
+    #[test]
+    fn dotfiles_are_recognised_by_name() {
+        let k = |n: &str| kind_of(Path::new(n));
+        assert_eq!(k(".env"), (None, Some(Plain::Env)));
+        assert_eq!(k(".env.local"), (None, Some(Plain::Env)));
+        assert_eq!(k("prod.env"), (None, Some(Plain::Env)));
+        assert_eq!(k(".zshrc"), (Some(Lang::Bash), None));
+        assert_eq!(k(".gitignore"), (None, Some(Plain::Conf)));
+        assert_eq!(k("main.rs"), (Some(Lang::Rust), None));
+        assert!(temp_name(".env").starts_with(".env.pry-"));
+    }
+
+    #[test]
+    fn env_lines_shade_keys_and_comments() {
+        let spans = Plain::Env.spans("API_KEY=abc\n");
+        assert_eq!(spans[0], (0, 7, shade_for("type")));
+        assert_eq!(spans[2], (8, 11, shade_for("string")));
+        assert_eq!(Plain::Env.spans("  # note\r\n"), vec![(2, 8, shade_for("comment"))]);
+    }
+
+    #[test]
+    fn saving_keeps_utf16_and_env_files() {
+        let d = std::env::temp_dir().join(format!("pry-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, before, after) in [
+            (".env", &b"A=1\r\n"[..], &b"A=1\r\nB"[..]),
+            ("u16.txt", &b"\xFF\xFEh\0"[..], &b"\xFF\xFEh\0B\0"[..]),
+            ("old.txt", &b"caf\xE9 "[..], &b"caf\xE9 B"[..]),
+        ] {
+            let p = d.join(name);
+            std::fs::write(&p, before).unwrap();
+            let mut e = Editor::open(&p).unwrap();
+            assert!(e.editable, "{name}");
+            let end = e.rope.len_chars();
+            e.replace(end..end, "B", false);
+            e.save().unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), after, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "no temp files left");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -529,7 +529,7 @@ unsafe fn tray_thread(on_cmd: Box<dyn Fn(TrayCmd)>, ready: std::sync::mpsc::Send
     }
     TRAY_CB.with(|c| *c.borrow_mut() = Some(on_cmd));
     TASKBAR_CREATED.with(|c| c.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
-    let icon = ring_icon();
+    let icon = tray_icon();
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, icon as isize);
     add_icon(hwnd, icon);
     let _ = ready.send(Some(hwnd as usize));
@@ -608,31 +608,13 @@ unsafe fn tray_menu(hwnd: HWND) -> Option<TrayCmd> {
     }
 }
 
-/// Placeholder tray icon until the real one is designed: the same ring as
-/// the window icon, white with a dark edge so it reads on light and dark
-/// taskbars.
-unsafe fn ring_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+/// pry's icon at the tray's size, from the resources build.rs put in the exe.
+unsafe fn tray_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let n = GetSystemMetrics(SM_CXSMICON).clamp(16, 64) as usize;
-    let c = (n as f32 - 1.0) / 2.0;
-    let (r_out, r_in) = (n as f32 * 0.44, n as f32 * 0.26);
-    let mut bgra = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
-            let inside = (1.0 - (d - r_out).max(r_in - d).max(0.0)).clamp(0.0, 1.0);
-            let edge = (1.0 - (d - r_out - 1.0).max(r_in - 1.0 - d).max(0.0)).clamp(0.0, 1.0);
-            let (v, a) = if inside > 0.0 { (255.0 * inside + 20.0 * (1.0 - inside), edge) } else { (20.0, edge) };
-            let i = (y * n + x) * 4;
-            let a8 = (a * 255.0) as u8;
-            let v8 = (v * a) as u8; // premultiplied
-            bgra[i..i + 4].copy_from_slice(&[v8, v8, v8, a8]);
-        }
-    }
-    let and_row = n.div_ceil(16) * 2;
-    let and = vec![0u8; and_row * n];
-    CreateIcon(GetModuleHandleW(std::ptr::null()), n as i32, n as i32, 1, 32, and.as_ptr(), bgra.as_ptr())
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, LoadImageW, IMAGE_ICON, SM_CXSMICON};
+    let n = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
+    // Resource 1; MAKEINTRESOURCE is the number cast to a pointer.
+    LoadImageW(GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance(1), IMAGE_ICON, n, n, 0) as _
 }
 
 #[cfg(test)]

@@ -26,5 +26,9 @@ import AppKit
     func volume(_ delta: Int32)
     /// Playback speed, 0.5 to 2. VLC keeps the pitch (its audio time-stretch is on by default).
     func setRate(_ rate: Float)
+    /// Mark the clip's start or end where playback is, then save it as a new file.
+    func markIn()
+    func markOut()
+    func saveClip()
     func stop()
 }

@@ -17,6 +17,18 @@ mkdir -p "$C/MacOS" "$C/Frameworks" "$C/Helpers" "$C/Resources/licenses"
 cp "$BIN/pry" "$C/MacOS/pry"
 cp "$BIN/libPryMedia.dylib" "$C/Frameworks/"
 cp Resources/Info.plist "$C/Info.plist"
+# Icons: the app's is ready made; the two file icons are built from their 1024 px png.
+cp ../assets/icons/pry.icns "$C/Resources/pry.icns"
+for kind in video unknown; do
+  set="$(mktemp -d)/pry-$kind.iconset"
+  mkdir -p "$set"
+  for n in 16 32 128 256 512; do
+    sips -z $n $n "../assets/icons/pry-$kind-1024.png" --out "$set/icon_${n}x$n.png" >/dev/null
+    sips -z $((n * 2)) $((n * 2)) "../assets/icons/pry-$kind-1024.png" --out "$set/icon_${n}x$n@2x.png" >/dev/null
+  done
+  iconutil -c icns "$set" -o "$C/Resources/pry-$kind.icns"
+  rm -rf "$(dirname "$set")"
+done
 # pry's VLCKit build is a single arm64 slice (macos-arm64).
 fw="$(find Vendor/VLCKit.xcframework -maxdepth 2 -path '*macos-*' -name VLCKit.framework -type d | head -1)"
 [ -n "$fw" ] || { echo "no macOS slice in Vendor/VLCKit.xcframework, run scripts/fetch-deps.sh" >&2; exit 1; }

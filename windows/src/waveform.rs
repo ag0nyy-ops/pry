@@ -110,13 +110,6 @@ impl Waveform {
         if duration > 0.0 {
             let x = area.min.x + (position / duration).clamp(0.0, 1.0) as f32 * area.width();
             painter.line_segment([Pos2::new(x, rect.min.y + 8.0), Pos2::new(x, rect.max.y - 8.0)], Stroke::new(1.5, Color32::from_gray(150)));
-            painter.text(
-                Pos2::new(area.min.x, rect.max.y - 10.0),
-                egui::Align2::LEFT_BOTTOM,
-                format!("{} / {}", clock(position), clock(duration)),
-                egui::FontId::monospace(12.0),
-                Color32::from_gray(150),
-            );
         }
         if duration > 0.0 && (resp.clicked() || resp.dragged()) {
             if let Some(p) = resp.interact_pointer_pos() {

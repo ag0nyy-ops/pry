@@ -8,6 +8,8 @@
 //!   `song.mp3`, then `song (1).mp3`, and so on. ffmpeg writes to a hidden
 //!   temporary name first, which is renamed only when it finished cleanly,
 //!   so a cancelled or failed run leaves nothing behind.
+//! - A clip (the scrubber's chop tool) is a stream copy: nothing is
+//!   re-encoded unless "exact" is picked. The source is never touched.
 //! - H.264 goes through Windows' own Media Foundation encoder (`h264_mf`),
 //!   not OpenH264, so pry doesn't ship an H.264 encoder of its own.
 
@@ -368,9 +370,36 @@ fn run(
     let dir = src.parent().ok_or("the file has no folder")?;
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "converted".into());
     let tmp = temp_output(dir, &stem, target.ext());
-    let _ = std::fs::remove_file(&tmp);
-    let mut child = Command::new(&ffmpeg)
-        .args(ffmpeg_args(target, src, &tmp, &probe))
+    run_ffmpeg(&ffmpeg, ffmpeg_args(target, src, &tmp, &probe), &tmp, probe.duration, state, cancel, child_slot, on_change)?;
+    finish(&tmp, dir, &stem, target.ext())
+}
+
+/// Picks the final name only now, so a file made meanwhile isn't replaced.
+fn finish(tmp: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
+    let fin = unique_output(dir, stem, ext);
+    std::fs::rename(tmp, &fin).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        format!("couldn't save {}: {e}", fin.display())
+    })?;
+    Ok(fin)
+}
+
+/// Runs ffmpeg into `tmp`, reporting progress. A failed or cancelled run
+/// leaves no file behind.
+#[allow(clippy::too_many_arguments)]
+fn run_ffmpeg(
+    ffmpeg: &Path,
+    args: Vec<String>,
+    tmp: &Path,
+    total: Option<f64>,
+    state: &Mutex<State>,
+    cancel: &AtomicBool,
+    child_slot: &Mutex<Option<Child>>,
+    on_change: &dyn Fn(),
+) -> Result<(), String> {
+    let _ = std::fs::remove_file(tmp);
+    let mut child = Command::new(ffmpeg)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -400,13 +429,13 @@ fn run(
         }
         last
     });
-    *state.lock().unwrap() = State::Running { done: 0.0, total: probe.duration };
+    *state.lock().unwrap() = State::Running { done: 0.0, total };
     on_change();
     if let Some(o) = out {
         let mut last_ui = std::time::Instant::now();
         for line in BufReader::new(o).lines().map_while(Result::ok) {
             if let Some(t) = progress_seconds(&line) {
-                *state.lock().unwrap() = State::Running { done: t, total: probe.duration };
+                *state.lock().unwrap() = State::Running { done: t, total };
                 if last_ui.elapsed().as_millis() >= 100 {
                     on_change();
                     last_ui = std::time::Instant::now();
@@ -417,24 +446,79 @@ fn run(
     let status = child_slot.lock().unwrap().take().map(|mut c| c.wait());
     let errors = errors.join().unwrap_or_default();
     let ok = matches!(status, Some(Ok(s)) if s.success());
-    if !ok || cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&tmp);
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let why = errors.last().cloned().unwrap_or_else(|| match status {
-            Some(Ok(s)) => format!("ffmpeg stopped with {s}"),
-            _ => "ffmpeg stopped".into(),
-        });
-        return Err(why);
+    if ok && !cancel.load(Ordering::Relaxed) {
+        return Ok(());
     }
-    // Pick the final name only now, so a file made meanwhile isn't replaced.
-    let fin = unique_output(dir, &stem, target.ext());
-    std::fs::rename(&tmp, &fin).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("couldn't save {}: {e}", fin.display())
-    })?;
-    Ok(fin)
+    let _ = std::fs::remove_file(tmp);
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    Err(errors.last().cloned().unwrap_or_else(|| match status {
+        Some(Ok(s)) => format!("ffmpeg stopped with {s}"),
+        _ => "ffmpeg stopped".into(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Clips (the chop tool)
+
+/// ffmpeg's arguments for cutting `start..start + len` out of `input`.
+/// `exact` re-encodes to mp4 so the cut lands on the frame; otherwise the
+/// streams are copied, which is lossless and starts on a keyframe.
+pub fn clip_args(input: &Path, output: &Path, start: f64, len: f64, exact: bool, probe: &Probe) -> Vec<String> {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut a = s(&["-nostdin", "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1", "-n", "-ss"]);
+    a.push(format!("{start:.3}"));
+    a.push("-i".into());
+    a.push(abs(input));
+    a.push("-t".into());
+    a.push(format!("{len:.3}"));
+    if exact {
+        a.extend(s(&["-map", "0:V:0", "-map", "0:a:0?", "-c:v", "h264_mf", "-b:v"]));
+        a.push(video_bitrate(probe.video).to_string());
+        a.extend(s(&["-pix_fmt", "nv12", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]));
+    } else {
+        a.extend(s(&["-map", "0", "-dn", "-ignore_unknown", "-c", "copy", "-avoid_negative_ts", "make_zero"]));
+    }
+    a.push(abs(output));
+    a
+}
+
+/// Saves `start..end` of `source` as "name clip.ext" next to it. The source
+/// is only read. If its container can't take a copy, the clip goes into mkv.
+pub fn clip(source: &Path, start: f64, end: f64, exact: bool, ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>, on_change: impl Fn() + Send + 'static) -> Job {
+    Job::spawn(source, "clip".into(), on_change, move |src, state, cancel, child, changed| {
+        let ffmpeg = ffmpeg.ok_or("ffmpeg.exe not found next to pry.exe")?;
+        let len = end - start;
+        if !(len > 0.0 && start >= 0.0) {
+            return Err("the end has to be after the start".into());
+        }
+        let probe = match ffprobe {
+            Some(fp) if exact => Command::new(fp)
+                .args(probe_args(src))
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| parse_probe(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or_default(),
+            _ => Probe::default(),
+        };
+        let dir = src.parent().ok_or("the file has no folder")?;
+        let stem = format!("{} clip", src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into()));
+        let ext = if exact { "mp4".to_string() } else { src.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "mkv".into()) };
+        // The temp name ends in the real extension: that's how ffmpeg picks
+        // the container.
+        let cut = |ext: &str| {
+            let tmp = dir.join(format!(".{stem}.pry-{}.part.{ext}", std::process::id()));
+            run_ffmpeg(&ffmpeg, clip_args(src, &tmp, start, len, exact, &probe), &tmp, Some(len), state, cancel, child, changed)?;
+            finish(&tmp, dir, &stem, ext)
+        };
+        match cut(&ext) {
+            Err(e) if !exact && !ext.eq_ignore_ascii_case("mkv") && !cancel.load(Ordering::Relaxed) => cut("mkv").map_err(|_| e),
+            done => done,
+        }
+    })
 }
 
 /// Image targets: decode exactly as the viewer does (WIC, then the image
@@ -556,6 +640,19 @@ mod tests {
         let tmp = temp_output(&dir, "song", "mp3");
         assert!(tmp.file_name().unwrap().to_string_lossy().starts_with(".song.mp3.pry-"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_clip_is_a_copy_that_never_overwrites() {
+        let a = clip_args(Path::new(r"C:\v\a.mkv"), Path::new(r"C:\v\out.mkv"), 5.0, 2.5, false, &Probe::default());
+        assert!(a.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(a.windows(2).any(|w| w == ["-ss", "5.000"]));
+        assert!(a.windows(2).any(|w| w == ["-t", "2.500"]));
+        assert!(a.contains(&"-n".to_string()));
+        let ss = a.iter().position(|x| x == "-ss").unwrap();
+        assert!(ss < a.iter().position(|x| x == "-i").unwrap(), "seek before the input");
+        let exact = clip_args(Path::new(r"C:\v\a.mkv"), Path::new(r"C:\v\out.mp4"), 0.0, 1.0, true, &Probe::default());
+        assert!(exact.windows(2).any(|w| w == ["-c:v", "h264_mf"]) && !exact.contains(&"copy".to_string()));
     }
 
     #[test]

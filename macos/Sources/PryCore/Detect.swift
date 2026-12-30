@@ -12,6 +12,10 @@ public enum Detect {
 
     public static func kind(header h: [UInt8], ext rawExt: String) -> Kind {
         let ext = rawExt.lowercased()
+        // UTF-16 text has NUL bytes, so its mark is checked first.
+        if has(h, 0, [0xFF, 0xFE]) || has(h, 0, [0xFE, 0xFF]) { return .text }
+        // A source file that starts with "ID3" or "OggS" is still source.
+        if codeExts.contains(ext) && looksLikeText(h) { return .text }
         if let m = magic(h, ext: ext) { return m }
         if looksLikeText(h) { return .text }
         if audioExts.contains(ext) { return .audio }
@@ -28,6 +32,12 @@ public enum Detect {
     static let audioExts: Set<String> = ["mp3", "mp2", "aac", "ac3", "eac3", "dts", "dtshd", "mpc", "amr", "ape", "tak",
                                          "shn", "mod", "xm", "s3m", "it", "wv", "tta", "dsf", "dff", "voc"]
     static let videoExts: Set<String> = ["m2v", "mpv", "h264", "264", "h265", "265", "hevc", "dv", "vob", "mpg", "mpeg", "nsv"]
+
+    /// Extensions that are only ever source, config or plain text.
+    static let codeExts: Set<String> = ["txt", "md", "log", "csv", "tsv", "json", "jsonl", "jsonc", "yaml", "yml", "toml", "ini", "cfg", "conf",
+                                        "env", "properties", "rs", "swift", "py", "js", "mjs", "cjs", "jsx", "tsx", "css", "scss", "java", "kt",
+                                        "c", "h", "cpp", "hpp", "cc", "cs", "go", "rb", "php", "pl", "lua", "r", "dart", "zig", "sh", "bash", "zsh",
+                                        "ps1", "bat", "cmd", "sql", "diff", "patch", "lock", "vue", "svelte", "gradle", "cmake"]
 
     static func magic(_ h: [UInt8], ext: String) -> Kind? {
         func at(_ o: Int, _ s: String) -> Bool { has(h, o, Array(s.utf8)) }

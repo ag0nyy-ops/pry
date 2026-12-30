@@ -1,6 +1,12 @@
+<p align="center"><img src="assets/icons/pry-256.png" width="128" alt="pry's icon"></p>
+
 # pry
 
-A fast file opener and converter for the files your computer's built-in apps can't open: odd audio and video formats first, with a text or hex view for everything else. Native apps for macOS and Windows. Open source.
+A fast opener for any file. Native apps for macOS and Windows. Open source.
+
+- **Any file opens:** media players for audio and video, viewers for what has one, and a text or hex view with file details for everything else.
+- **Edit code and config:** any text file, including `.env` and dotfiles, saved in its own encoding and line endings. [Editor](docs/editor.md)
+- **Scrub and chop:** drag through a video, mark a start and an end, save that part as a new file. [Timeline](docs/timeline.md)
 
 | Platform | Folder |
 |----------|--------|

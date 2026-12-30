@@ -19,6 +19,8 @@ use crate::documents;
 use crate::html;
 use crate::model;
 use crate::editor;
+use crate::timeline::{self, Timeline};
+use crate::text;
 use crate::picture;
 use crate::resident;
 use crate::mpv::Player;
@@ -60,6 +62,8 @@ enum Msg {
     Preview { file: PathBuf, archive: PathBuf },
     /// A short note for the bar.
     Notice(String),
+    /// The open file is text, so viewers can offer its source.
+    TextFile(u64),
 }
 
 enum Content {
@@ -97,6 +101,12 @@ pub struct App {
     video: Option<VideoHost>,
     wave: Option<Waveform>,
     wave_for: Option<PathBuf>,
+    /// The scrubber's clip marks.
+    timeline: Timeline,
+    /// The open file is text (whatever viewer shows it).
+    text_file: bool,
+    /// The editor is showing a viewer's source; `view` goes back.
+    viewing_source: bool,
     convert_open: bool,
     fullscreen: bool,
     /// Loop, speed, zoom and hex width: the bar's quick actions.
@@ -214,6 +224,37 @@ impl Bench {
     }
 }
 
+/// "3.4 MB, changed 2026-12-30", for files pry can only show as bytes.
+fn file_info(path: &std::path::Path) -> String {
+    let Ok(m) = std::fs::metadata(path) else { return String::new() };
+    let size = match m.len() {
+        n if n < 1024 => format!("{n} bytes"),
+        n if n < 1 << 20 => format!("{:.1} KB", n as f64 / 1024.0),
+        n if n < 1 << 30 => format!("{:.1} MB", n as f64 / f64::from(1 << 20)),
+        n => format!("{:.2} GB", n as f64 / f64::from(1 << 30)),
+    };
+    match m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(d) => {
+            let (y, mo, day) = civil(d.as_secs() as i64 / 86_400);
+            format!("{size}, changed {y}-{mo:02}-{day:02}")
+        }
+        None => size,
+    }
+}
+
+/// The calendar date `days` after 1970-01-01 (Howard Hinnant's algorithm).
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
 fn system_fonts() -> FontDefinitions {
     let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts");
     let mut fonts = FontDefinitions::empty();
@@ -278,6 +319,9 @@ impl App {
             video: VideoHost::new(hwnd),
             wave: None,
             wave_for: None,
+            timeline: Timeline::default(),
+            text_file: false,
+            viewing_source: false,
             convert_open: false,
             fullscreen: false,
             settings: Settings::default(),
@@ -489,6 +533,9 @@ impl App {
         self.path = None;
         self.wave = None;
         self.wave_for = None;
+        self.timeline.clear();
+        self.text_file = false;
+        self.viewing_source = false;
         self.pending_media = None;
         self.pending_page = None;
         self.opened_as_page = false;
@@ -600,6 +647,9 @@ impl App {
         self.archive_needs_password = false;
         self.wave = None;
         self.wave_for = None;
+        self.timeline.clear();
+        self.text_file = false;
+        self.viewing_source = false;
         if let Some(p) = &self.player {
             if !p.is_current(&path) {
                 p.stop();
@@ -626,6 +676,10 @@ impl App {
                 }
                 let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
                 let found = detect::detect(&head, &ext);
+                let textual = detect::looks_like_text(&head) || text::looks_like_legacy(&head);
+                if textual && std::fs::metadata(&path).is_ok_and(|m| m.len() <= editor::MAX_EDIT_BYTES) {
+                    let _ = tx.send(Msg::TextFile(id));
+                }
                 // Lottie (v0.6): a json or dotLottie file that is an animation.
                 if let Some(json) = html::lottie_json(&path, &head, &ext) {
                     let msg = match system::find_tool("lottie_light.min.js") {
@@ -755,11 +809,12 @@ impl App {
                         }
                     }
                     Kind::Binary => {
-                        let banner = Some(format!("{}, shown as hex. This version doesn't preview it yet.", found.name));
+                        let banner = Some(format!("{}, shown as hex. No preview for this one. {}", found.name, file_info(&path)));
                         let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
                     }
                     Kind::Unknown => {
-                        let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner: None });
+                        let banner = Some(format!("unknown file type, shown as hex. {}", file_info(&path)));
+                        let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Hex, banner });
                     }
                 }
                 ctx.request_repaint();
@@ -845,6 +900,9 @@ impl App {
                     self.hide_stage = 0;
                     if req.compress {
                         let Some(p) = req.path else { continue };
+                        if !self.confirm_leave() {
+                            continue;
+                        }
                         // Explorer runs the verb once per selected item; items
                         // within a second of each other join one session.
                         match &mut self.content {
@@ -885,9 +943,16 @@ impl App {
                     }
                     ctx.request_repaint();
                 }
-                Msg::Editor { id, editor } if id == self.open_id => {
+                Msg::Editor { id, mut editor } if id == self.open_id => {
+                    // A file pulled out of an archive is a temp copy: saving
+                    // it would be thrown away with the temp folder.
+                    if self.return_to.is_some() {
+                        editor.editable = false;
+                        editor.message = Some("inside an archive, so read-only".into());
+                    }
                     self.content = Content::Editor(*editor);
                 }
+                Msg::TextFile(id) if id == self.open_id => self.text_file = true,
                 Msg::Model { id, mesh, format } if id == self.open_id => {
                     self.content = Content::Model(model::View::new(mesh, format));
                 }
@@ -1041,18 +1106,23 @@ impl App {
         }
     }
 
-    /// Between a page and its markup: `source` and `page` in the bar.
+    /// Between a viewer and the file's text: `source` and `view` in the bar.
+    /// The source opens in the editor.
     fn toggle_page_source(&mut self, ctx: &egui::Context) {
         let Some(path) = self.path.clone() else { return };
         match &self.content {
-            Content::Page(_) => {
+            Content::Page(_) | Content::Model(_) => {
+                self.viewing_source = true;
                 let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.open_id);
                 std::thread::spawn(move || {
-                    let _ = tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None });
+                    let _ = match editor::Editor::open(&path) {
+                        Ok(e) => tx.send(Msg::Editor { id, editor: Box::new(e) }),
+                        Err(_) => tx.send(Msg::View { id, src: Source::open(&path), mode: Mode::Text, banner: None }),
+                    };
                     ctx.request_repaint();
                 });
             }
-            Content::View(_) => self.open(ctx, path),
+            Content::View(_) | Content::Editor(_) => self.open(ctx, path),
             _ => {}
         }
     }
@@ -1083,6 +1153,45 @@ impl App {
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    /// Marks the clip's start or end where playback is now.
+    fn mark(&mut self, start: bool) {
+        let Some(p) = &self.player else { return };
+        let (loaded, at) = {
+            let s = p.state.lock().unwrap();
+            (s.loaded, s.position)
+        };
+        if loaded {
+            if start {
+                self.timeline.set_start(at);
+            } else {
+                self.timeline.set_end(at);
+            }
+        }
+    }
+
+    fn job_running(&self) -> bool {
+        self.convert_job.as_ref().is_some_and(|j| !j.state().is_over())
+    }
+
+    /// The scrubber strip under audio and video, and what it asks for.
+    fn timeline_ui(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some(p) = &self.player else { return };
+        let s = p.state.lock().unwrap().clone();
+        let busy = self.job_running();
+        match self.timeline.ui(ui, rect, s.position, s.duration, s.paused, s.has_video, busy) {
+            Some(timeline::Action::Seek(t)) => p.seek_absolute(t),
+            Some(timeline::Action::TogglePlay) => p.toggle_pause(),
+            Some(timeline::Action::Save { start, end, exact }) => {
+                if let Some(path) = self.path.clone() {
+                    let c = ui.ctx().clone();
+                    self.convert_job = Some(convert::clip(&path, start, end, exact, system::find_tool("ffmpeg.exe"), system::find_tool("ffprobe.exe"), move || c.request_repaint()));
+                    self.convert_open = true;
+                }
+            }
+            None => {}
+        }
     }
 
     fn is_media(&self) -> bool {
@@ -1185,6 +1294,12 @@ impl App {
             }
         }
         if self.is_media() {
+            if pressed(Modifiers::NONE, Key::I) {
+                self.mark(true);
+            }
+            if pressed(Modifiers::NONE, Key::O) {
+                self.mark(false);
+            }
             if let Some(p) = &self.player {
                 if pressed(Modifiers::NONE, Key::Space) {
                     p.toggle_pause();
@@ -1217,6 +1332,8 @@ impl App {
         const QUIT: u32 = 8;
         const STAY: u32 = 9;
         const LOGIN: u32 = 10;
+        const MARK_IN: u32 = 11;
+        const MARK_OUT: u32 = 12;
         let media = self.is_media() && self.player.is_some();
         let paused = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().paused);
         let looping = self.settings.looping;
@@ -1228,6 +1345,8 @@ impl App {
         let items = [
             MenuItem::Item { id: PLAY, label: if paused { "Play\tSpace" } else { "Pause\tSpace" }, checked: false, enabled: media },
             MenuItem::Item { id: LOOP, label: "Loop\tCtrl+L", checked: looping, enabled: media },
+            MenuItem::Item { id: MARK_IN, label: "Set clip start\tI", checked: false, enabled: media },
+            MenuItem::Item { id: MARK_OUT, label: "Set clip end\tO", checked: false, enabled: media },
             MenuItem::Separator,
             MenuItem::Item { id: NEXT, label: "Next file in folder\tCtrl+Right", checked: false, enabled: has_file },
             MenuItem::Item { id: PREV, label: "Previous file in folder\tCtrl+Left", checked: false, enabled: has_file },
@@ -1253,6 +1372,8 @@ impl App {
                 }
             }
             Some(LOOP) => self.toggle_loop(),
+            Some(MARK_IN) => self.mark(true),
+            Some(MARK_OUT) => self.mark(false),
             Some(NEXT) => self.step_file(1),
             Some(PREV) => self.step_file(-1),
             Some(HEX) => self.toggle_view_mode(ctx),
@@ -1316,6 +1437,12 @@ impl App {
                         e.toggle_editing();
                     }
                 }
+                if self.viewing_source {
+                    row.gap();
+                    if row.item(ui, "ed-view", "view", Item::Button { active: false, enabled: true }).clicked() {
+                        self.toggle_page_source(ui.ctx());
+                    }
+                }
             }
             Set::Model => {
                 row.item(ui, "zoom-label", "zoom", Item::Label);
@@ -1331,6 +1458,12 @@ impl App {
                 if row.item(ui, "model-reset", "reset", Item::Button { active: false, enabled: true }).clicked() {
                     if let Content::Model(v) = &mut self.content {
                         v.reset();
+                    }
+                }
+                if self.text_file {
+                    row.gap();
+                    if row.item(ui, "model-source", "source", Item::Button { active: false, enabled: true }).clicked() {
+                        self.toggle_page_source(ui.ctx());
                     }
                 }
             }
@@ -1456,8 +1589,8 @@ impl App {
             Set::Page => {
                 self.zoom_stepper(ui, &mut row, &s);
                 row.gap();
-                // A converted document's "source" would be pry's own HTML.
-                if self.page_doc.is_none() && row.item(ui, "source", "source", Item::Button { active: false, enabled: true }).clicked() {
+                // Only files that are text themselves have a source to show.
+                if self.text_file && row.item(ui, "source", "source", Item::Button { active: false, enabled: true }).clicked() {
                     self.toggle_page_source(ui.ctx());
                 }
             }
@@ -1812,6 +1945,16 @@ impl eframe::App for App {
             self.toggle_fullscreen(&ctx);
         }
 
+        // Audio and video keep a strip at the bottom for the scrubber (not in
+        // full screen). mpv's window covers its area, so they can't overlap.
+        let strip = if self.is_media() && !self.fullscreen && self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().loaded) {
+            let r = Rect::from_min_max(Pos2::new(content.min.x, (content.max.y - timeline::HEIGHT).max(content.min.y)), content.max);
+            content.max.y = r.min.y;
+            Some(r)
+        } else {
+            None
+        };
+
         let mut preview = None;
         match &mut self.content {
             Content::Empty => Self::empty_hint(ui, content),
@@ -1858,6 +2001,9 @@ impl eframe::App for App {
             }
         }
         self.place_video(&ctx, content);
+        if let Some(r) = strip {
+            self.timeline_ui(ui, r);
+        }
         self.bench_tick(&ctx);
         if self.hide_stage == 1 {
             // This empty frame is what the window shows next time; hide on
@@ -1869,5 +2015,15 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dates() {
+        assert_eq!(super::civil(0), (1970, 1, 1));
+        assert_eq!(super::civil(20_817), (2026, 12, 30));
+        assert_eq!(super::civil(19_782), (2024, 2, 29));
     }
 }

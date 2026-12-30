@@ -1,7 +1,7 @@
 <!-- pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE -->
 # pry for Windows
 
-A black window that opens basically any file, as fast as it can. This folder is the Windows app, written in Rust. Status: **v0.3**: media playback, an audio waveform, a converter for audio and video, saved web pages (html, svg, mht) shown with scripts off and no network, and a text/hex fallback for everything else.
+A black window that opens basically any file, as fast as it can. This folder is the Windows app, written in Rust. It plays audio and video with a scrubber and a chop tool, converts, edits text and code, shows pictures, documents, archives, pages and 3D models, and falls back to text or hex for everything else.
 
 ## Use it
 
@@ -34,13 +34,14 @@ The top bar has quick actions that follow what's open: loop and speed for audio 
 | Ctrl+Right / Ctrl+Left | next / previous file in the folder |
 | Ctrl+H | switch between text and hex view (replace, while editing) |
 | Ctrl+Shift+E, Ctrl+S | edit a text file, save it |
+| I / O | mark a clip's start and end (audio and video) |
 | Ctrl+E or `convert` | converter: audio and video to mp4, webm, mp3, m4a, opus, flac or wav, saved next to the file |
 | F11, double-click video | full screen (Esc leaves) |
 | Ctrl+W, close button | close (to the tray when resident) |
 | Ctrl+Q | quit |
 | Wheel, PgUp/PgDn, Home/End, arrows | scroll text and hex |
 
-Click or drag on the waveform to seek.
+Drag the strip under a video or audio file (or the waveform) to seek. `set start`, `set end`, `save clip` cut a part into a new file. Spec: [docs/timeline.md](../docs/timeline.md).
 
 ## How it works
 

@@ -19,6 +19,8 @@ mod resident;
 #[cfg_attr(not(test), allow(dead_code))]
 mod safepath;
 mod system;
+mod text;
+mod timeline;
 mod viewer;
 mod waveform;
 mod win;
@@ -99,20 +101,14 @@ fn attach_console() {
     unsafe { AttachConsole(u32::MAX) };
 }
 
-/// A white ring on transparent, drawn in code so startup decodes no image.
+/// The window's icon: a small png of pry's logo, built in.
 fn icon() -> eframe::egui::IconData {
-    const N: u32 = 32;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            // Ring between radius 9 and 14, with a soft 1px edge.
-            let a = (1.0 - (d - 14.0).max(9.0 - d).max(0.0)).clamp(0.0, 1.0);
-            rgba.extend_from_slice(&[255, 255, 255, (a * 255.0) as u8]);
-        }
-    }
-    eframe::egui::IconData { rgba, width: N, height: N }
+    image::load_from_memory_with_format(include_bytes!("../../assets/icons/pry-64.png"), image::ImageFormat::Png)
+        .map(|i| {
+            let i = i.into_rgba8();
+            eframe::egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }
+        })
+        .unwrap_or_default()
 }
 
 /// `pry --convert <file> <target>`: the converter without a window, for

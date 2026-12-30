@@ -1,7 +1,9 @@
 // pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
 import AppKit
 import CoreAudio
+import Quartz
 import SwiftUI
+import UniformTypeIdentifiers
 import PryCore
 import PryShared
 
@@ -18,6 +20,10 @@ struct PryApp: App {
                     Button("Open…") { viewer.openPanel() }.keyboardShortcut("o")
                     Button("Next File") { viewer.step(1) }.keyboardShortcut("]").disabled(viewer.url == nil)
                     Button("Previous File") { viewer.step(-1) }.keyboardShortcut("[").disabled(viewer.url == nil)
+                    Divider()
+                    Button(viewer.isEditing ? "Stop Editing" : "Edit") { viewer.editor?.toggleEditing() }
+                        .keyboardShortcut("e", modifiers: [.command, .shift]).disabled(viewer.editor == nil)
+                    Button("Save") { viewer.editor?.save() }.keyboardShortcut("s").disabled(viewer.editor == nil)
                     Divider()
                     Button("Convert…") {}.keyboardShortcut("e").disabled(true)   // v0.3
                 }
@@ -36,6 +42,10 @@ struct PryApp: App {
                     Button("Faster") { viewer.stepSpeed(1) }.keyboardShortcut("]", modifiers: [])
                         .disabled(!viewer.quick.canSpeedUp)
                     Button("Normal Speed") { viewer.resetSpeed() }.keyboardShortcut(.delete, modifiers: [])
+                    Divider()
+                    Button("Set Clip Start") { viewer.media?.markIn() }.keyboardShortcut("i", modifiers: [])
+                    Button("Set Clip End") { viewer.media?.markOut() }.keyboardShortcut("o", modifiers: [])
+                    Button("Save Clip") { viewer.media?.saveClip() }.keyboardShortcut("s", modifiers: [.command, .shift])
                   }
                   .disabled(!viewer.isMedia)
                 }
@@ -46,8 +56,10 @@ struct PryApp: App {
                     Button("Zoom Out") { viewer.stepZoom(-1) }.keyboardShortcut("-").disabled(!viewer.quick.canZoomOut)
                     Button("Actual Size") { viewer.resetZoom() }.keyboardShortcut("0")
                   }
-                  .disabled(viewer.rows == nil)
+                  .disabled(viewer.rows == nil && viewer.editor == nil)
                 }
+                // Find and replace in the editor.
+                TextEditingCommands()
             }
     }
 }
@@ -85,6 +97,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
+        Viewer.shared.editor?.confirmLeave() == false ? .terminateCancel : .terminateNow
+    }
+}
+
+/// Asks about unsaved edits before the window closes.
+final class CloseGuard: NSObject, NSWindowDelegate {
+    func windowShouldClose(_ sender: NSWindow) -> Bool { Viewer.shared.editor?.confirmLeave() ?? true }
 }
 
 /// Owns the single window and whatever it is showing.
@@ -101,6 +122,9 @@ final class Viewer: ObservableObject {
     }
     private(set) var media: (NSView & MediaPlayer)?
     @Published private(set) var rows: RowsView?
+    @Published private(set) var editor: EditorView?
+    @Published private(set) var isEditing = false
+    private let closeGuard = CloseGuard()
     private let quickBar = QuickBar()
     private let host = Host()
 
@@ -121,6 +145,7 @@ final class Viewer: ObservableObject {
         w.appearance = NSAppearance(named: .darkAqua)
         w.isReleasedWhenClosed = false
         w.setFrameAutosaveName("pry")
+        w.delegate = closeGuard
         if w.frame.origin == .zero { w.center() }
 
         let root = DropView(frame: w.contentRect(forFrameRect: w.frame))
@@ -160,6 +185,7 @@ final class Viewer: ObservableObject {
     }
 
     func open(_ url: URL) {
+        guard editor?.confirmLeave() ?? true else { return }
         generation += 1
         let gen = generation
         self.url = url
@@ -175,12 +201,19 @@ final class Viewer: ObservableObject {
                 header = [UInt8](try fh.read(upToCount: Detect.headerSize) ?? Data())
                 try? fh.close()
             } catch {
+                Bench.set("read_error", error.localizedDescription)
                 DispatchQueue.main.async { if gen == self.generation { self.showError("Can't read this file.", url: nil) } }
                 return
             }
             let kind = Detect.kind(header: header, ext: url.pathExtension)
             let engine = kind == .audio || kind == .video ? MediaEngine.load() : nil
             engine?.warmUp()
+            // Text up to 10 MB opens in the editor; its bytes are read here, off the main thread.
+            var file: (text: String, encoding: TextEncoding)?
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            if kind == .text, size <= TextFile.maxEditBytes, let data = try? Data(contentsOf: url) {
+                file = TextFile.decode(data)
+            }
             DispatchQueue.main.async {
                 guard gen == self.generation else { return }
                 Bench.set("kind", kind.rawValue)
@@ -190,8 +223,12 @@ final class Viewer: ObservableObject {
                     guard let engine else { return self.showError("The media engine is missing from this build.", url: url) }
                     self.host.onError = { if gen == self.generation { self.showError("Can't play this file.", url: url) } }
                     self.show(engine.make(url: url, audio: kind == .audio, host: self.host))
-                case .text: self.show(self.makeRows(url: url, hex: false))
-                case .binary: self.show(self.makeRows(url: url, hex: true))
+                case .text:
+                    if let file { self.showEditor(url, file.text, file.encoding) }
+                    else { self.show(self.makeRows(url: url, hex: false)) }
+                case .binary:
+                    if Self.quickLookable(url) { self.showPreview(url) }
+                    else { self.showBanner("Unknown file type, shown as hex. \(Self.fileInfo(url))", url: url) }
                 }
             }
         }
@@ -199,11 +236,17 @@ final class Viewer: ObservableObject {
 
     func showError(_ message: String, url: URL?) {
         Bench.set("error", message)
+        showBanner(url.map { "\(message) \(Self.fileInfo($0))" } ?? message, url: url)
+        if url == nil { Bench.finish() }
+    }
+
+    /// One line on top, and the file's bytes under it when it can be read.
+    private func showBanner(_ message: String, url: URL?) {
         let v = NSView()
         let label = NSTextField(labelWithString: message)
         label.textColor = .lightGray
         label.font = .systemFont(ofSize: 13)
-        label.sizeToFit()
+        label.lineBreakMode = .byTruncatingTail
         v.addSubview(label)
         var rows: RowsView?
         if let url { rows = makeRows(url: url, hex: true); v.addSubview(rows!) }
@@ -213,23 +256,64 @@ final class Viewer: ObservableObject {
         label.autoresizingMask = [.width, .minYMargin]
         rows?.frame = NSRect(x: 0, y: 0, width: b.width, height: b.height - lh)
         rows?.autoresizingMask = [.width, .height]
-        if url == nil { Bench.finish() }
+    }
+
+    private func showEditor(_ url: URL, _ text: String, _ encoding: TextEncoding) {
+        let e = EditorView(url: url, contents: text, encoding: encoding, zoom: quick.zoomValue)
+        e.onChange = { [weak self, weak e] in
+            guard let self, let e, e === self.editor else { return }
+            self.isEditing = e.editing
+            self.quickBar.show(.editor)
+        }
+        show(e)
+        e.focus()
+        // The text is drawn when this run loop pass ends.
+        DispatchQueue.main.async { Bench.mark("rows_ms"); Bench.finish() }
+    }
+
+    /// Pictures, PDFs and documents have a preview built into macOS.
+    private static func quickLookable(_ url: URL) -> Bool {
+        guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
+        let kinds: [UTType] = [.image, .pdf, .compositeContent, .presentation, .spreadsheet, .threeDContent]
+        return kinds.contains { type.conforms(to: $0) }
+    }
+
+    private func showPreview(_ url: URL) {
+        guard let preview = QLPreviewView(frame: content.bounds, style: .normal) else {
+            return showBanner("No preview, shown as hex. \(Self.fileInfo(url))", url: url)
+        }
+        preview.previewItem = url as NSURL
+        show(preview)
+        DispatchQueue.main.async { Bench.mark("rows_ms"); Bench.finish() }
+    }
+
+    private static func fileInfo(_ url: URL) -> String {
+        let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        var parts: [String] = []
+        if let size = v?.fileSize { parts.append(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)) }
+        if let date = v?.contentModificationDate { parts.append("changed \(date.formatted(date: .numeric, time: .omitted))") }
+        return parts.joined(separator: ", ")
     }
 
     private func show(_ v: NSView) {
         media?.stop()
+        (shown as? QLPreviewView)?.close()
         shown?.removeFromSuperview()
+        editor = v as? EditorView
+        isEditing = false
+        window.isDocumentEdited = false
         media = v as? NSView & MediaPlayer
         isMedia = media != nil
         rows = v as? RowsView ?? v.subviews.lazy.compactMap { $0 as? RowsView }.first
         let actions: QuickActions.Set
-        if isMedia { actions = .media } else if let rows { actions = rows.isHex ? .hex : .text } else { actions = .hidden }
+        if isMedia { actions = .media } else if editor != nil { actions = .editor } else if let rows { actions = rows.isHex ? .hex : .text } else { actions = .hidden }
         quickBar.show(actions)
         v.frame = content.bounds
         v.autoresizingMask = [.width, .height]
         content.addSubview(v)
         shown = v
         window.makeFirstResponder(v.subviews.first { $0 is RowsView } ?? v)
+        editor?.focus()
     }
 
     private func showHint() {
@@ -255,8 +339,8 @@ final class Viewer: ObservableObject {
     func stepSpeed(_ d: Int) { if quick.stepSpeed(d) { media?.setRate(quick.speedValue) } }
     func resetSpeed() { if quick.resetSpeed() { media?.setRate(quick.speedValue) } }
 
-    func stepZoom(_ d: Int) { if quick.stepZoom(d) { rows?.zoom = quick.zoomValue } }
-    func resetZoom() { if quick.resetZoom() { rows?.zoom = quick.zoomValue } }
+    func stepZoom(_ d: Int) { if quick.stepZoom(d) { rows?.zoom = quick.zoomValue; editor?.zoom = quick.zoomValue } }
+    func resetZoom() { if quick.resetZoom() { rows?.zoom = quick.zoomValue; editor?.zoom = quick.zoomValue } }
 
     func setHexWidth(_ w: Int) {
         guard w != quick.hexWidth else { return }
@@ -355,6 +439,14 @@ final class QuickBar: NSView {
                       BarButton("+", enabled: q.canSpeedUp) { v.stepSpeed(1) }]
         case .text:
             zoom()
+        case .editor:
+            zoom()
+            gap(10)
+            if v.editor?.editing == true {
+                items.append(BarButton("save", enabled: v.editor?.dirty == true) { v.editor?.save() })
+            } else {
+                items.append(BarButton("edit") { v.editor?.toggleEditing() })
+            }
         case .hex:
             items.append(Self.label("bytes"))
             for w in QuickActions.hexWidths {

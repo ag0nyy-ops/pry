@@ -177,3 +177,85 @@ final class QuickActionsTests: XCTestCase {
         XCTAssertEqual(QuickActions.hexTop(10, from: 16, to: 32), 5)
     }
 }
+
+final class TextFileTests: XCTestCase {
+    func testEveryEncodingRoundTrips() throws {
+        let cases: [([UInt8], TextEncoding)] = [
+            (Array("A=1\r\nB=2\n".utf8), .utf8),
+            ([0xEF, 0xBB, 0xBF] + Array("hi\r\n".utf8), .utf8BOM),
+            ([0xFF, 0xFE, 0x68, 0, 0x0D, 0, 0x0A, 0], .utf16LE),
+            ([0xFE, 0xFF, 0, 0x68], .utf16BE),
+            ([0x63, 0x61, 0x66, 0xE9, 0x20, 0x80, 0x81, 0x0A], .windows1252),
+        ]
+        for (bytes, encoding) in cases {
+            let file = try XCTUnwrap(TextFile.decode(Data(bytes)), "\(encoding)")
+            XCTAssertEqual(file.encoding, encoding)
+            XCTAssertEqual(try TextFile.encode(file.text, file.encoding), Data(bytes))
+        }
+    }
+
+    func testBinaryIsNotText() {
+        XCTAssertNil(TextFile.decode(Data([0x7F, 0x45, 0x4C, 0x46, 0, 0, 0xFF])))
+        XCTAssertNil(TextFile.decode(Data(Array("ok".utf8) + [0] + Array("nul".utf8))))
+    }
+
+    func testNewline() {
+        XCTAssertEqual(TextFile.newline(of: "a\r\nb\r\n"), "\r\n")
+        XCTAssertEqual(TextFile.newline(of: "a\nb\n"), "\n")
+    }
+
+    func testSaveKeepsPermissionsAndFollowsSymlinks() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("pry-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let env = dir.appendingPathComponent(".env"), link = dir.appendingPathComponent("link.env")
+        try Data("A=1\n".utf8).write(to: env)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: env.path)
+        try fm.createSymbolicLink(at: link, withDestinationURL: env)
+        try TextFile.save("A=2\n", .utf8, to: link)
+        XCTAssertEqual(try String(contentsOf: env, encoding: .utf8), "A=2\n")
+        XCTAssertEqual(try fm.attributesOfItem(atPath: env.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), env.path)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), [".env", "link.env"])
+    }
+
+    func testHighlightFindsKeysAndComments() {
+        let env = Highlight.forFile(".env")!.spans("# note\nAPI_KEY=abc\n")
+        XCTAssertEqual(env.first?.shade, .comment)
+        XCTAssertTrue(env.contains { $0.shade == .key && $0.range.length == 7 })
+        XCTAssertTrue(Highlight.forFile("main.swift")!.spans("let x = 1 // hi").contains { $0.shade == .comment })
+        XCTAssertNil(Highlight.forFile("notes.xyz"))
+    }
+
+    func testSourceFilesThatLookLikeMediaAreText() {
+        XCTAssertEqual(Detect.kind(header: Array("ID3 parser notes\n".utf8), ext: "md"), .text)
+        XCTAssertEqual(Detect.kind(header: [0xFF, 0xFE, 0x68, 0x00], ext: "txt"), .text)
+    }
+}
+
+final class ClipTests: XCTestCase {
+    func testMarksStayInOrder() {
+        var m = ClipMarks()
+        XCTAssertNil(m.range(duration: 60))
+        m.setEnd(10)
+        XCTAssertEqual(m.range(duration: 60)?.end, 10)
+        m.setStart(20)
+        XCTAssertNil(m.end)
+        m.setEnd(5)
+        XCTAssertNil(m.start)
+    }
+
+    func testClipIsACopyThatNeverOverwrites() throws {
+        let a = Clip.arguments(input: URL(fileURLWithPath: "/v/a.mkv"), output: URL(fileURLWithPath: "/v/o.mkv"), start: 5, length: 2.5, exact: false)
+        XCTAssertTrue(a.contains("-n"))
+        XCTAssertTrue(a.contains("copy"))
+        XCTAssertLessThan(try XCTUnwrap(a.firstIndex(of: "-ss")), try XCTUnwrap(a.firstIndex(of: "-i")))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data().write(to: dir.appendingPathComponent("a clip.mkv"))
+        XCTAssertEqual(Clip.unusedURL(in: dir, stem: "a clip", ext: "mkv").lastPathComponent, "a clip (1).mkv")
+        XCTAssertEqual(Clip.stamp(61.25), "1:01.2")
+    }
+}

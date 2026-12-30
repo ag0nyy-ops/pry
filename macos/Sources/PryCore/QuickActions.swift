@@ -13,6 +13,7 @@ public struct QuickActions: Equatable, Sendable {
         case media   // loop, speed
         case text    // zoom
         case hex     // bytes per row, zoom
+        case editor  // zoom, edit or save
     }
 
     /// Playback speeds, 0.5x to 2x in quarter steps.

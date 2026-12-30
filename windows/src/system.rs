@@ -83,7 +83,8 @@ pub const OPEN_WITH: &[&str] = &[
     "mkv", "mk3d", "webm", "avi", "flv", "f4v", "wmv", "asf", "ogv", "ogm", "vob", "mpg", "mpeg", "m2v", "m2ts", "mts",
     "ts", "rm", "rmvb", "divx", "mxf", "nut", "ivf", "y4m", "dv", "wtv", "nsv", "amv", "mp4", "m4v", "mov", "3gp",
     "3g2", "txt", "md", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
-    "srt", "ass", "ssa", "vtt", "html", "htm", "xhtml", "svg", "mht", "mhtml",
+    "srt", "ass", "ssa", "vtt", "env", "rs", "swift", "py", "js", "jsx", "tsx", "css", "scss", "java", "kt", "c", "h", "cpp", "hpp", "cs",
+    "go", "rb", "php", "lua", "sh", "ps1", "bat", "cmd", "sql", "lock", "gitignore", "jsonc", "properties", "html", "htm", "xhtml", "svg", "mht", "mhtml",
     // Images (v0.4). heic, avif, jxl and raw need their Windows codecs.
     "png", "apng", "jpg", "jpeg", "jfif", "gif", "bmp", "dib", "tif", "tiff", "webp", "ico", "avif", "heic", "heif", "jxl",
     "tga", "hdr", "exr", "qoi", "pbm", "pgm", "ppm", "pnm", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
@@ -94,29 +95,68 @@ pub const OPEN_WITH: &[&str] = &[
 
 const APP_KEY: &str = r"Software\Classes\Applications\pry.exe";
 
+/// File kinds with their own icon: the ProgID suffix, the name Explorer
+/// shows, and the icon's resource number in pry.exe (see build.rs).
+const KINDS: &[(&str, &str, u16)] = &[
+    ("text", "Text file", 2),
+    ("video", "Video", 3),
+    ("audio", "Audio", 4),
+    ("image", "Image", 5),
+    ("html", "Web page", 6),
+    ("docs", "Document", 7),
+    ("archive", "Archive", 8),
+];
+
+/// Which of `KINDS` an `OPEN_WITH` extension is.
+fn kind_of(ext: &str) -> &'static str {
+    match ext {
+        "mkv" | "mk3d" | "webm" | "avi" | "flv" | "f4v" | "wmv" | "asf" | "ogv" | "ogm" | "vob" | "mpg" | "mpeg" | "m2v" | "m2ts" | "mts" | "rm" | "rmvb" | "divx"
+        | "mxf" | "nut" | "ivf" | "y4m" | "dv" | "wtv" | "nsv" | "amv" | "mp4" | "m4v" | "mov" | "3gp" | "3g2" => "video",
+        "ogg" | "oga" | "opus" | "spx" | "mka" | "weba" | "wma" | "ape" | "wv" | "tta" | "tak" | "mpc" | "ac3" | "eac3" | "dts" | "amr" | "dsf" | "dff" | "mod"
+        | "xm" | "s3m" | "it" | "mp3" | "wav" | "flac" | "aac" | "m4a" | "m4b" | "aif" | "aiff" | "caf" | "au" => "audio",
+        "png" | "apng" | "jpg" | "jpeg" | "jfif" | "gif" | "bmp" | "dib" | "tif" | "tiff" | "webp" | "ico" | "avif" | "heic" | "heif" | "jxl" | "tga" | "hdr"
+        | "exr" | "qoi" | "pbm" | "pgm" | "ppm" | "pnm" | "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2" => "image",
+        "html" | "htm" | "xhtml" | "svg" | "mht" | "mhtml" => "html",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "rtf" | "epub" => "docs",
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst" | "tzst" | "cab" | "iso" | "cbz" | "cbr" | "cb7" => "archive",
+        _ => "text",
+    }
+}
+
 /// Adds pry to "Open with" for the current user. Never touches the default
 /// app for any extension: it only adds `OpenWithProgids` entries and an
 /// `Applications\pry.exe` key, which Windows lists but does not select.
 pub fn register() -> std::io::Result<()> {
-    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
     use winreg::RegKey;
     let exe = std::env::current_exe()?;
+    let open = format!("\"{}\" \"%1\"", exe.display());
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (app, _) = hkcu.create_subkey(APP_KEY)?;
     app.set_value("FriendlyAppName", &"pry")?;
     let (cmd, _) = app.create_subkey(r"shell\open\command")?;
-    cmd.set_value("", &format!("\"{}\" \"%1\"", exe.display()))?;
+    cmd.set_value("", &open)?;
     let (types, _) = app.create_subkey("SupportedTypes")?;
-    let (progid, _) = hkcu.create_subkey(r"Software\Classes\pry.file")?;
-    progid.set_value("", &"pry")?;
-    progid.set_value("FriendlyTypeName", &"File (pry)")?;
-    let (pcmd, _) = progid.create_subkey(r"shell\open\command")?;
-    pcmd.set_value("", &format!("\"{}\" \"%1\"", exe.display()))?;
+    for (kind, name, icon) in KINDS {
+        let (progid, _) = hkcu.create_subkey(format!(r"Software\Classes\pry.{kind}"))?;
+        progid.set_value("", &format!("{name} (pry)"))?;
+        progid.set_value("FriendlyTypeName", &format!("{name} (pry)"))?;
+        let (i, _) = progid.create_subkey("DefaultIcon")?;
+        // A negative number is a resource id, not a position.
+        i.set_value("", &format!("\"{}\",-{icon}", exe.display()))?;
+        let (pcmd, _) = progid.create_subkey(r"shell\open\command")?;
+        pcmd.set_value("", &open)?;
+    }
     for ext in OPEN_WITH {
         types.set_value(format!(".{ext}"), &"")?;
         let (k, _) = hkcu.create_subkey(format!(r"Software\Classes\.{ext}\OpenWithProgids"))?;
-        k.set_value("pry.file", &"")?;
+        k.set_value(format!("pry.{}", kind_of(ext)), &"")?;
+        // Older versions used one ProgID for everything.
+        if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"Software\Classes\.{ext}\OpenWithProgids"), KEY_ALL_ACCESS) {
+            let _ = k.delete_value("pry.file");
+        }
     }
+    let _ = hkcu.delete_subkey_all(r"Software\Classes\pry.file");
     // "Compress with pry" on files and folders (v0.4). Explorer runs it once
     // per selected item; the resident pry gathers them into one archive.
     for class in COMPRESS_CLASSES {
@@ -139,7 +179,10 @@ pub fn unregister() -> std::io::Result<()> {
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(APP_KEY);
-    let _ = hkcu.delete_subkey_all(r"Software\Classes\pry.file");
+    let progids: Vec<String> = KINDS.iter().map(|(k, ..)| format!("pry.{k}")).chain(["pry.file".into()]).collect();
+    for p in &progids {
+        let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{p}"));
+    }
     for class in COMPRESS_CLASSES {
         let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{class}\shell\{COMPRESS_VERB}"));
     }
@@ -147,7 +190,9 @@ pub fn unregister() -> std::io::Result<()> {
     crate::resident::forget();
     for ext in OPEN_WITH {
         if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"Software\Classes\.{ext}\OpenWithProgids"), KEY_ALL_ACCESS) {
-            let _ = k.delete_value("pry.file");
+            for p in &progids {
+                let _ = k.delete_value(p);
+            }
         }
     }
     notify_shell();
@@ -173,6 +218,15 @@ mod tests {
         for ext in ["png", "jpg", "jpeg", "gif", "webp", "heic", "avif", "bmp", "tiff", "zip", "7z", "rar", "tar", "gz", "pdf", "docx", "xlsx", "pptx", "odt", "epub", "rtf", "doc"] {
             assert!(OPEN_WITH.contains(&ext), "{ext} missing from Open with");
         }
+    }
+
+    #[test]
+    fn every_open_with_type_has_an_icon_kind() {
+        for ext in OPEN_WITH {
+            assert!(KINDS.iter().any(|(k, ..)| *k == kind_of(ext)), "{ext}");
+        }
+        assert_eq!(kind_of("env"), "text");
+        assert_eq!(kind_of("mkv"), "video");
     }
 
     #[test]
