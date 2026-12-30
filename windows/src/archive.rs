@@ -465,8 +465,8 @@ pub fn extract_into(
         }
         Format::System => {
             // bsdtar's defaults refuse "..", absolute paths and writing
-            // through symlinks; -P is never passed. Links are still not
-            // wanted, so they're excluded by name first.
+            // through symlinks; -P is never passed. It has no switch to
+            // leave links out, so they're deleted afterwards.
             let mut cmd = Command::new(system_tar());
             cmd.arg("-x").arg("-f").arg(path).arg("-C").arg(dest);
             if let Some(pw) = password {
@@ -499,10 +499,32 @@ pub fn extract_into(
             if !out.status.success() {
                 return Err(classify_tar_error(&String::from_utf8_lossy(&out.stderr)));
             }
+            remove_links(dest, &list(path, format).unwrap_or_default());
             report.files = count_files(dest);
         }
     }
     Ok(report)
+}
+
+/// Deletes every symlink or junction under `dest`, then the hard links the
+/// listing names. In that order, so no remaining path runs through a link.
+fn remove_links(dest: &Path, entries: &[Entry]) {
+    fn symlinks(dir: &Path) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_symlink() {
+                let _ = std::fs::remove_file(e.path()).or_else(|_| std::fs::remove_dir(e.path()));
+            } else if t.is_dir() {
+                symlinks(&e.path());
+            }
+        }
+    }
+    symlinks(dest);
+    for e in entries.iter().filter(|e| e.link) {
+        if let Ok(p) = safe_join(dest, &e.name) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 fn count_files(dir: &Path) -> u64 {

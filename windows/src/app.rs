@@ -59,7 +59,7 @@ enum Msg {
     Editor { id: u64, editor: Box<editor::Editor> },
     Archive { id: u64, format: archive::Format, entries: Vec<archive::Entry> },
     /// An entry pulled out of `archive` to look at.
-    Preview { file: PathBuf, archive: PathBuf },
+    Preview { id: u64, file: PathBuf, archive: PathBuf },
     /// A short note for the bar.
     Notice(String),
     /// The open file is text, so viewers can offer its source.
@@ -512,10 +512,12 @@ impl App {
         let (Some(path), Content::Archive(v)) = (self.path.clone(), &self.content) else { return };
         let format = v.format;
         let pw = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
-        let (tx, c) = (self.tx.clone(), ctx.clone());
+        // A later open or double-click wins over a slow extraction.
+        self.open_id += 1;
+        let (tx, c, id) = (self.tx.clone(), ctx.clone(), self.open_id);
         std::thread::spawn(move || {
             let msg = match archive::extract_preview(&path, format, &name, pw.as_deref()) {
-                Ok(file) => Msg::Preview { file, archive: path },
+                Ok(file) => Msg::Preview { id, file, archive: path },
                 Err(e) => Msg::Notice(format!("couldn't open {name}: {e}")),
             };
             let _ = tx.send(msg);
@@ -968,7 +970,7 @@ impl App {
                     self.content = Content::Archive(v);
                 }
                 Msg::Notice(text) => self.notice = Some((text, Instant::now())),
-                Msg::Preview { file, archive } => {
+                Msg::Preview { id, file, archive } if id == self.open_id => {
                     self.open(ctx, file);
                     self.return_to = Some(archive);
                 }

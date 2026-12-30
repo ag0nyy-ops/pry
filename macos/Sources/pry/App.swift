@@ -65,6 +65,7 @@ struct PryApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var openingArgument = false
 
     override init() {
         Bench.mark("main_ms")
@@ -82,13 +83,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let args = Array(CommandLine.arguments.dropFirst())
         if let path = args.enumerated().first(where: { !$0.element.hasPrefix("-") && ($0.offset == 0 || args[$0.offset - 1] != "--snapshot") })?.element {
             // Next turn: the window draws before anything else happens.
+            openingArgument = true
             DispatchQueue.main.async { Viewer.shared.open(URL(fileURLWithPath: path)) }
         }
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         Bench.mark("launched_ms")
-        if Viewer.shared.url == nil { Bench.finishIfIdle() }
+        // The argument may not be open yet; finishing now would end --bench before detection.
+        if !openingArgument && Viewer.shared.url == nil { Bench.finishIfIdle() }
     }
 
     func application(_ app: NSApplication, open urls: [URL]) {

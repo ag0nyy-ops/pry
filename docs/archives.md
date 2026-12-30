@@ -23,7 +23,7 @@ An archive opens as a list: size and path per entry, a header with the format, f
 Safety rules:
 
 1. **Nothing escapes the folder.** Every entry name goes through `safepath::safe_join` (no `..`, no absolute paths, no drive letters or device names, no trailing dots). Entries that fail are skipped and reported. bsdtar is run without `-P`, so its own checks refuse the same things.
-2. **Links are never created.** Symlinks and hard links in tar and zip are listed as `(link, not extracted)` and skipped. So are devices and fifos.
+2. **Links are never created.** Symlinks and hard links in tar and zip are listed as `(link, not extracted)` and skipped. So are devices and fifos. rar, cab and iso go through Windows' tar.exe, which can't skip links, so they are deleted right after extraction.
 3. **Nothing half-extracted.** Extraction goes into a hidden `.name.pry-<pid>.part` folder. It's renamed to the final name only after a clean finish, and deleted on failure or cancel.
 
 ## Previewing
