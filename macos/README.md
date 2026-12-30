@@ -6,7 +6,7 @@ pry is a Swift app (SwiftUI `App` plus AppKit views) and is unsandboxed. It decl
 
 ## Using it
 
-Open a file from Finder (Open With → pry), drag it onto the window, or press ⌘O. The bar holds one option, `convert`. It stays disabled until v0.3.
+Open a file from Finder (Open With → pry), drag it onto the window, or press ⌘O. The bar holds `convert` (disabled until v0.3) and, left of it, quick actions for what's open: loop and speed for audio and video, zoom for text, bytes per row and zoom for hex. They carry over to the next file in the window and aren't saved. Spec: [docs/quick-actions.md](../docs/quick-actions.md).
 
 | Key | Action |
 |-----|--------|
@@ -14,6 +14,8 @@ Open a file from Finder (Open With → pry), drag it onto the window, or press �
 | ← / → | back / forward 5 seconds |
 | ↑ / ↓ | volume |
 | ⌘L | loop |
+| [ / ] / Delete | slower / faster / back to 1x |
+| ⌘+ (or ⌘=) / ⌘- / ⌘0 | zoom text and hex in / out / back to 100% |
 | ⌘] / ⌘[ | next / previous file in the folder |
 | click or drag the waveform | seek |
 
