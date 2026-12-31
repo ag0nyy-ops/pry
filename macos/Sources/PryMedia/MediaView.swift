@@ -12,6 +12,7 @@ import PryShared
     private let wave = WaveformView()
     private let timeline = TimelineView()
     private var chop: Process?
+    private var chopTmp: URL?
     private let player: VLCMediaPlayer
     private var decided = false
     private var peaksStarted = false
@@ -77,6 +78,11 @@ import PryShared
         if atEnd { restart() } else { player.play() }
     }
     public func jump(_ seconds: Int32) {
+        // After the end, going back starts the file again at that point.
+        if atEnd {
+            if seconds < 0, timeline.duration > 0 { seek(max(0, (timeline.duration + Double(seconds)) / timeline.duration)) }
+            return
+        }
         userSeeked = true
         seconds < 0 ? player.jumpBackward(-seconds) : player.jumpForward(seconds)
     }
@@ -94,6 +100,19 @@ import PryShared
     public func markIn() { timeline.markStart() }
     public func markOut() { timeline.markEnd() }
     public func saveClip() { timeline.saveClip() }
+    public var savingClip: Bool { timeline.busy }
+    public func cancelClip() {
+        stopped = true   // the worker won't try the next container
+        if let p = chop, p.isRunning {
+            kill(p.processIdentifier, SIGKILL)
+            p.waitUntilExit()
+        }
+        if let t = chopTmp { try? FileManager.default.removeItem(at: t) }
+        chop = nil
+        chopTmp = nil
+        timeline.busy = false
+        timeline.note = "clip discarded"
+    }
     private func restart() {
         atEnd = false
         playingSince = nil
@@ -140,8 +159,11 @@ import PryShared
         let decoded = (player.media?.numberOfDecodedVideoBlocks ?? 0) > 0
         if decoded { advanced = true }
         let length = Double(player.media?.length.intValue ?? 0) / 1000
-        let ran = playingSince.map { Date().timeIntervalSince($0) } ?? 0
-        if !userSeeked && ((length > 0 && ran < length * 0.5) || (length <= 0 && !advanced)) {
+        // Media time, so playing at 2x isn't taken for ending early.
+        let ran = (playingSince.map { Date().timeIntervalSince($0) } ?? 0) * Double(max(1, player.rate))
+        // A damaged or half-downloaded file that did play keeps its player.
+        let played = (player.media?.numberOfPlayedAudioBuffers ?? 0) > 0 || (player.media?.numberOfDisplayedPictures ?? 0) > 0
+        if !userSeeked && !played && ((length > 0 && ran < length * 0.5) || (length <= 0 && !advanced)) {
             host.mediaFailed()
             return
         }
@@ -202,7 +224,7 @@ import PryShared
         let exe = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ffmpeg")
         guard FileManager.default.isExecutableFile(atPath: exe.path) else { timeline.note = "ffmpeg is missing from this build"; return }
         let source = url, dir = source.deletingLastPathComponent()
-        let stem = source.deletingPathExtension().lastPathComponent + " clip"
+        let stem = Clip.stem(for: source)
         let ext = exact ? "mp4" : (source.pathExtension.isEmpty ? "mkv" : source.pathExtension)
         timeline.busy = true
         timeline.saved = nil
@@ -213,7 +235,7 @@ import PryShared
             let tries = !exact && ext.lowercased() != "mkv" ? [ext, "mkv"] : [ext]
             for ext in tries {
                 // The temp name ends in the real extension: that's how ffmpeg picks the container.
-                let tmp = dir.appendingPathComponent(".\(stem).pry-\(ProcessInfo.processInfo.processIdentifier).part.\(ext)")
+                let tmp = dir.appendingPathComponent(".\(stem).pry-\(UUID().uuidString.prefix(8)).part.\(ext)")
                 try? FileManager.default.removeItem(at: tmp)
                 let p = Process()
                 p.executableURL = exe
@@ -222,7 +244,9 @@ import PryShared
                 p.standardError = err
                 p.standardOutput = FileHandle.nullDevice
                 do { try p.run() } catch { failure = error.localizedDescription; break }
-                DispatchQueue.main.sync { if self?.stopped != false { p.terminate() } else { self?.chop = p } }
+                DispatchQueue.main.sync {
+                    if let self, !self.stopped { self.chop = p; self.chopTmp = tmp } else { p.terminate() }
+                }
                 let said = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 p.waitUntilExit()
                 if p.terminationStatus == 0 {
@@ -302,7 +326,7 @@ import PryShared
             carry.append(chunk)
             let usable = carry.count / 4 * 4
             carry.prefix(usable).withUnsafeBytes { peaks.feed($0.bindMemory(to: Float.self)) }
-            carry = carry.suffix(from: carry.startIndex + usable)
+            carry = Data(carry.suffix(from: carry.startIndex + usable))   // a slice would keep every byte decoded so far
             if Date().timeIntervalSince(lastPush) > 0.1 {
                 lastPush = Date()
                 let snapshot = peaks

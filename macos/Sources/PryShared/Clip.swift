@@ -48,6 +48,14 @@ public enum Clip {
         return a + [output.path]
     }
 
+    /// The clip's name without extension. Cut so that the temporary name made from it
+    /// still fits in the 255 bytes a file name may have.
+    public static func stem(for source: URL) -> String {
+        var s = source.deletingPathExtension().lastPathComponent
+        while s.utf8.count > 180 { s.removeLast() }
+        return s + " clip"
+    }
+
     /// `dir/stem.ext`, or `dir/stem (1).ext`, `(2)`... whichever doesn't exist.
     public static func unusedURL(in dir: URL, stem: String, ext: String) -> URL {
         var url = dir.appendingPathComponent("\(stem).\(ext)")

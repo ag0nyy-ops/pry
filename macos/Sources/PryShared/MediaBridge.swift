@@ -30,5 +30,8 @@ import AppKit
     func markIn()
     func markOut()
     func saveClip()
+    /// A clip is being written. Cancelling stops it and removes what was written.
+    var savingClip: Bool { get }
+    func cancelClip()
     func stop()
 }

@@ -55,7 +55,13 @@ public enum Detect {
         if at(0, [0xB7, 0xD8, 0x00, 0x20, 0x37, 0x49, 0xDA, 0x11]) { return .video }      // WTV
         if at(0, ".RMF") { return audioIfExt }                                            // RealMedia
         if at(0, [0x2E, 0x72, 0x61, 0xFD]) { return .audio }                              // old RealAudio
+        // HEIC, AVIF and Canon CR3 pictures share MP4's box layout.
+        if at(4, "ftyp"), ["heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1", "avif", "avis", "crx "].contains(where: { at(8, $0) }) {
+            return .binary
+        }
         if at(4, "ftyp") { return audioIfExt }                                            // MP4 / MOV / F4V
+        // A PDF can start with nothing but text.
+        if at(0, "%PDF-") { return .binary }
         if at(0, "FLV") && h.count > 3 && h[3] == 1 { return .video }
         if at(0, [0x00, 0x00, 0x01, 0xBA]) || at(0, [0x00, 0x00, 0x01, 0xB3]) { return .video } // MPEG PS / ES
         if isTransportStream(h) { return .video }

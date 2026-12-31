@@ -102,13 +102,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-        Viewer.shared.editor?.confirmLeave() == false ? .terminateCancel : .terminateNow
+        Viewer.shared.confirmLeave() ? .terminateNow : .terminateCancel
     }
 }
 
-/// Asks about unsaved edits before the window closes.
+/// Asks about unsaved edits, or a clip still saving, before the window closes.
 final class CloseGuard: NSObject, NSWindowDelegate {
-    func windowShouldClose(_ sender: NSWindow) -> Bool { Viewer.shared.editor?.confirmLeave() ?? true }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { Viewer.shared.confirmLeave() }
 }
 
 /// Owns the single window and whatever it is showing.
@@ -187,8 +187,22 @@ final class Viewer: ObservableObject {
         NSApp.activate()
     }
 
+    /// Before anything that would drop unsaved edits or a clip being saved. True means go ahead.
+    func confirmLeave() -> Bool {
+        guard editor?.confirmLeave() ?? true else { return false }
+        guard let media, media.savingClip else { return true }
+        let alert = NSAlert()
+        alert.messageText = "A clip is still being saved"
+        alert.addButton(withTitle: "Keep Saving")
+        alert.addButton(withTitle: "Discard Clip")
+        // It may also finish while the question is up.
+        if alert.runModal() == .alertSecondButtonReturn { media.cancelClip() }
+        return !media.savingClip
+    }
+
     func open(_ url: URL) {
-        guard editor?.confirmLeave() ?? true else { return }
+        guard confirmLeave() else { return }
+        editor?.lockForLeaving()
         generation += 1
         let gen = generation
         self.url = url
@@ -200,6 +214,9 @@ final class Viewer: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let header: [UInt8]
             do {
+                // Opening a pipe or a device would hang the thread until something writes to it.
+                let type = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.type] as? FileAttributeType
+                guard type == .typeRegular else { throw CocoaError(.fileReadUnknown) }
                 let fh = try FileHandle(forReadingFrom: url)
                 header = [UInt8](try fh.read(upToCount: Detect.headerSize) ?? Data())
                 try? fh.close()
@@ -212,11 +229,14 @@ final class Viewer: ObservableObject {
             let engine = kind == .audio || kind == .video ? MediaEngine.load() : nil
             engine?.warmUp()
             // Text up to 10 MB opens in the editor; its bytes are read here, off the main thread.
-            var file: (text: String, encoding: TextEncoding)?
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            if kind == .text, size <= TextFile.maxEditBytes, let data = try? Data(contentsOf: url) {
-                file = TextFile.decode(data)
+            var file: (text: String, encoding: TextEncoding, disk: Data)?
+            var binaryAfterAll = false
+            if kind == .text, TextFile.size(of: url) <= TextFile.maxEditBytes, let data = try? Data(contentsOf: url) {
+                if let d = TextFile.decode(data) { file = (d.text, d.encoding, data) }
+                // A text-looking start with NUL bytes further in is a binary file.
+                else if data.contains(0), !header.starts(with: [0xFF, 0xFE]), !header.starts(with: [0xFE, 0xFF]) { binaryAfterAll = true }
             }
+            let asHex = binaryAfterAll
             DispatchQueue.main.async {
                 guard gen == self.generation else { return }
                 Bench.set("kind", kind.rawValue)
@@ -227,8 +247,8 @@ final class Viewer: ObservableObject {
                     self.host.onError = { if gen == self.generation { self.showError("Can't play this file.", url: url) } }
                     self.show(engine.make(url: url, audio: kind == .audio, host: self.host))
                 case .text:
-                    if let file { self.showEditor(url, file.text, file.encoding) }
-                    else { self.show(self.makeRows(url: url, hex: false)) }
+                    if let file { self.showEditor(url, file.text, file.encoding, file.disk) }
+                    else { self.show(self.makeRows(url: url, hex: asHex)) }
                 case .binary:
                     if Self.quickLookable(url) { self.showPreview(url) }
                     else { self.showBanner("Unknown file type, shown as hex. \(Self.fileInfo(url))", url: url) }
@@ -261,8 +281,8 @@ final class Viewer: ObservableObject {
         rows?.autoresizingMask = [.width, .height]
     }
 
-    private func showEditor(_ url: URL, _ text: String, _ encoding: TextEncoding) {
-        let e = EditorView(url: url, contents: text, encoding: encoding, zoom: quick.zoomValue)
+    private func showEditor(_ url: URL, _ text: String, _ encoding: TextEncoding, _ disk: Data) {
+        let e = EditorView(url: url, contents: text, encoding: encoding, disk: disk, zoom: quick.zoomValue)
         e.onChange = { [weak self, weak e] in
             guard let self, let e, e === self.editor else { return }
             self.isEditing = e.editing
@@ -360,15 +380,17 @@ final class Viewer: ObservableObject {
     /// Next or previous file in the same folder, in Finder order.
     func step(_ delta: Int) {
         guard let url else { return }
+        let gen = generation
         DispatchQueue.global(qos: .userInitiated).async {
             let dir = url.deletingLastPathComponent()
             let files = ((try? FileManager.default.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? [])
-                .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+                .filter { (try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
                 .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
             guard let i = files.firstIndex(where: { $0.lastPathComponent == url.lastPathComponent }),
                   files.indices.contains(i + delta) else { return }
-            DispatchQueue.main.async { self.open(files[i + delta]) }
+            // Something else opened while the folder was being read: leave it up.
+            DispatchQueue.main.async { if gen == self.generation { self.open(files[i + delta]) } }
         }
     }
 }
