@@ -1229,10 +1229,12 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::W) {
             self.close_window(ctx);
         }
-        if !editing && pressed(Modifiers::COMMAND, Key::ArrowRight) {
+        // A text field (find, go to line, password) keeps them for itself.
+        let typing = editing || ctx.text_edit_focused();
+        if !typing && pressed(Modifiers::COMMAND, Key::ArrowRight) {
             self.step_file(1);
         }
-        if !editing && pressed(Modifiers::COMMAND, Key::ArrowLeft) {
+        if !typing && pressed(Modifiers::COMMAND, Key::ArrowLeft) {
             self.step_file(-1);
         }
         if pressed(Modifiers::NONE, Key::F11) {
