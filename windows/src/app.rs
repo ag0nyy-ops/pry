@@ -465,7 +465,8 @@ impl App {
 
     fn save_editor(&mut self) {
         if let Content::Editor(e) = &mut self.content {
-            if e.editing && e.dirty {
+            // Unsaved edits stay saveable after editing is switched off.
+            if e.dirty {
                 if let Err(err) = e.save() {
                     e.message = Some(format!("couldn't save: {err}"));
                 }
