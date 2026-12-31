@@ -284,6 +284,13 @@ impl Player {
     }
 
     pub fn toggle_pause(&self) {
+        // At the end mpv holds the last frame (keep-open) and unpausing does
+        // nothing, so Play starts over.
+        if get_string(&self.api, self.handle, "eof-reached").as_deref() == Some("yes") {
+            self.seek_absolute(0.0);
+            self.set("pause", "no");
+            return;
+        }
         let _ = self.command(&["cycle", "pause"]);
     }
 
