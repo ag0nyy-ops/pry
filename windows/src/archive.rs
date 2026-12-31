@@ -211,6 +211,19 @@ pub fn list(path: &Path, format: Format) -> Result<Vec<Entry>, Error> {
     }
 }
 
+/// Why reading a 7z's entries failed. Bad data means a wrong password only
+/// when one was given; without one the archive is damaged.
+fn seven_read_error(message: String, had_password: bool) -> Error {
+    let s = message.to_ascii_lowercase();
+    if !had_password && s.contains("password") {
+        Error::NeedPassword
+    } else if had_password && (s.contains("password") || s.contains("checksum") || s.contains("crc")) {
+        Error::WrongPassword
+    } else {
+        Error::Other(message)
+    }
+}
+
 fn seven_needs_password(e: &sevenz_rust2::Error) -> bool {
     let s = e.to_string().to_ascii_lowercase();
     s.contains("password")
@@ -423,14 +436,7 @@ pub fn extract_into(
                 return Err(e);
             }
             if let Err(e) = res {
-                let s = e.to_string().to_ascii_lowercase();
-                return Err(if password.is_none() && s.contains("password") {
-                    Error::NeedPassword
-                } else if s.contains("password") || s.contains("checksum") || s.contains("crc") && password.is_some() {
-                    Error::WrongPassword
-                } else {
-                    other(e)
-                });
+                return Err(seven_read_error(e.to_string(), password.is_some()));
             }
         }
         Format::Tar(comp) => {
@@ -1006,6 +1012,14 @@ mod tests {
         assert_eq!((l.name.as_str(), l.link), ("testlink", true));
         assert!(parse_tar_line("drwxr-xr-x  0 0      0           0 Jun 26  2011 testdir").unwrap().dir);
         assert!(parse_tar_line("garbage").is_none());
+    }
+
+    #[test]
+    fn a_damaged_7z_is_not_called_a_wrong_password() {
+        let e = |had| seven_read_error("checksum verification failed".into(), had);
+        assert!(matches!(e(false), Error::Other(_)));
+        assert!(matches!(e(true), Error::WrongPassword));
+        assert!(matches!(seven_read_error("password required".into(), false), Error::NeedPassword));
     }
 
     #[test]
