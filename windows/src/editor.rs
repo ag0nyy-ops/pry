@@ -306,6 +306,8 @@ pub struct Editor {
     anchor: Option<usize>,
     goal_col: Option<usize>,
     top: usize,
+    /// Lines that fit in the window, as last drawn.
+    rows: usize,
     scroll_px: f32,
     left_cols: usize,
     undo: Vec<Change>,
@@ -351,6 +353,7 @@ impl Editor {
             anchor: None,
             goal_col: None,
             top: 0,
+            rows: 20,
             scroll_px: 0.0,
             left_cols: 0,
             undo: Vec::new(),
@@ -612,8 +615,8 @@ impl Editor {
                 self.anchor = Some(start);
                 self.cursor = start + q.chars().count();
                 let l = self.line_of(start);
-                if l < self.top || l > self.top + 20 {
-                    self.top = l.saturating_sub(5);
+                if l < self.top || l >= self.top + self.rows {
+                    self.top = l.saturating_sub(5.min(self.rows / 2));
                 }
                 true
             }
@@ -886,6 +889,7 @@ impl Editor {
         let status_h = row_h + 4.0;
         let text_rect = Rect::from_min_max(body.min, Pos2::new(body.max.x, body.max.y - status_h));
         let visible = ((text_rect.height() / row_h).floor() as usize).max(1);
+        self.rows = visible;
 
         let resp = ui.interact(text_rect, self.id, Sense::click_and_drag());
         if resp.clicked() || resp.drag_started() {
@@ -1347,5 +1351,14 @@ mod tests {
         assert!(!e.dirty);
         assert!(std::fs::read_dir(&d).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().ends_with(".tmp")), "temp file left behind");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn find_scrolls_to_a_match_below_a_short_window() {
+        let text = format!("{}needle\n", "x\n".repeat(15));
+        let mut e = Editor::from_bytes(Path::new("a.txt"), text.as_bytes(), None);
+        e.rows = 8;
+        assert!(e.find_next("needle", false));
+        assert!(e.top <= 15 && 15 < e.top + e.rows, "top {}", e.top);
     }
 }
