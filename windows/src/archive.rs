@@ -479,7 +479,7 @@ pub fn extract_into(
                 cmd.arg("--passphrase").arg(pw);
             }
             if let Some(o) = only {
-                cmd.arg("--").arg(o);
+                cmd.arg("--").arg(literal_pattern(o));
             }
             let child = cmd
                 .stdin(Stdio::null())
@@ -510,6 +510,18 @@ pub fn extract_into(
         }
     }
     Ok(report)
+}
+
+/// bsdtar reads a member name as a glob: `a[1].txt` would extract `a1.txt`.
+fn literal_pattern(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '[' | ']' | '*' | '?' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Deletes every symlink or junction under `dest`, then the hard links the
@@ -1115,6 +1127,28 @@ mod tests {
         assert_eq!(std::fs::read(out.join("dir").join("x.txt")).unwrap(), b"abc");
         assert_eq!(report.skipped, vec!["link".to_string()]);
         assert!(!out.join("link").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn system_tar_takes_bracketed_names_literally() {
+        let d = tmp("brackets");
+        let path = d.join("t.tar");
+        let mut b = tar::Builder::new(File::create(&path).unwrap());
+        for (name, data) in [("a1.txt", &b"one"[..]), ("a[1].txt", &b"two"[..]), ("[x.txt", &b"three"[..])] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, data).unwrap();
+        }
+        b.into_inner().unwrap();
+        for (name, data) in [("a[1].txt", "two"), ("[x.txt", "three"), ("a1.txt", "one")] {
+            let out = d.join(format!("out-{data}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let (st, ca, ch) = (Mutex::new(State::Probing), AtomicBool::new(false), Mutex::new(None));
+            extract_into(&path, Format::System, &out, None, Some(name), None, &st, &ca, &ch, &|| {}).unwrap();
+            assert_eq!(std::fs::read_to_string(out.join(name)).unwrap(), data, "{name}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
