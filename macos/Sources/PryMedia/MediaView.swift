@@ -8,6 +8,7 @@ import PryShared
 @objc(PryMediaView) public final class MediaView: NSView, VLCMediaPlayerDelegate, MediaPlayer {
     private let host: MediaHost
     private let url: URL
+    private let audioOnly: Bool
     private let video = VLCVideoView()
     private let wave = WaveformView()
     private let timeline = TimelineView()
@@ -31,6 +32,7 @@ import PryShared
 
     init(url: URL, audio: Bool, host: MediaHost) {
         self.url = url
+        audioOnly = audio
         self.host = host
         host.benchMark("media_ms")
         player = VLCMediaPlayer(videoView: video)
@@ -185,6 +187,8 @@ import PryShared
         }
         if !decided {
             if player.hasVideoOut { decide(video: true) } else if ms > 1000 { decide(video: false) }
+        } else if !audioOnly && video.isHidden && player.hasVideoOut {
+            decide(video: true)   // the picture started after the sound did
         }
         let len = Int(player.media?.length.intValue ?? 0)
         if len > 0 { wave.durationMs = len; timeline.duration = Double(len) / 1000 }
@@ -285,13 +289,13 @@ import PryShared
                 DispatchQueue.main.async { self?.peaksDone(Peaks(values: values), cached: true) }
                 return
             }
-            guard let self, let p = self.decodePeaks() else {
+            guard let p = MediaView.decodePeaks(url: url, for: { [weak self] in self }) else {
                 DispatchQueue.main.async { self?.host.benchSet("peaks", "none"); self?.host.benchMark("peaks_ms"); self?.benchDoneIfReady() }
                 return
             }
             try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? p.values.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: cache, options: .atomic)
-            DispatchQueue.main.async { self.peaksDone(p, cached: false) }
+            DispatchQueue.main.async { self?.peaksDone(p, cached: false) }
         }
     }
 
@@ -304,7 +308,8 @@ import PryShared
 
     /// Streams mono f32 PCM out of ffmpeg and buckets it, pushing partial peaks
     /// to the view as they come in. Nil if ffmpeg is missing or fails.
-    private func decodePeaks() -> Peaks? {
+    /// `view` is only asked on the main thread.
+    private static func decodePeaks(url: URL, for view: @escaping () -> MediaView?) -> Peaks? {
         let exe = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ffmpeg")
         guard FileManager.default.isExecutableFile(atPath: exe.path) else { return nil }
         let p = Process()
@@ -316,7 +321,7 @@ import PryShared
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
-        DispatchQueue.main.sync { if stopped { p.terminate() } else { ffmpeg = p } }
+        DispatchQueue.main.sync { if let v = view(), !v.stopped { v.ffmpeg = p } else { p.terminate() } }
 
         var peaks = Peaks()
         var carry = Data()
@@ -330,7 +335,7 @@ import PryShared
             if Date().timeIntervalSince(lastPush) > 0.1 {
                 lastPush = Date()
                 let snapshot = peaks
-                DispatchQueue.main.async { [weak self] in self?.wave.peaks = snapshot }
+                DispatchQueue.main.async { view()?.wave.peaks = snapshot }
             }
         }
         p.waitUntilExit()

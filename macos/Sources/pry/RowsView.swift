@@ -86,6 +86,7 @@ final class RowsView: NSView {
         data = Data()
         lines = nil
         rowCount = 0
+        top = 0
         anchor = nil; cursor = nil
         load()
     }
@@ -294,12 +295,15 @@ final class RowsView: NSView {
         checkSize()
         guard rows.upperBound < rowCount else { return }
         var out = ""
+        var last = rows.lowerBound
         for r in rows {
             out += text(row: r)
+            last = r
+            if out.utf8.count >= 50_000_000 { break }
             // A long line shown as several rows is copied back as one.
             if r < rows.upperBound, lines?.endsLine(r) ?? true { out += "\n" }
         }
-        if rows.upperBound < sel.upperBound { NSSound.beep() }   // cut at 100k rows
+        if last < sel.upperBound { NSSound.beep() }   // cut at 100k rows or 50 MB
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(out, forType: .string)
     }
@@ -307,6 +311,8 @@ final class RowsView: NSView {
     override func accessibilityValue() -> Any? {
         checkSize()
         let first = Int(top)
-        return (first..<min(rowCount, first + Int(visibleRows) + 1)).map(text(row:)).joined(separator: "\n")
+        let end = min(rowCount, first + Int(visibleRows) + 1)
+        guard first < end else { return "" }
+        return (first..<end).map(text(row:)).joined(separator: "\n")
     }
 }

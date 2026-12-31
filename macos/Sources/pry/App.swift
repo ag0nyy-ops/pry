@@ -599,7 +599,14 @@ enum Bench {
         // `--snapshot out.png`: the window's layers half a second later, once everything has drawn.
         // VLC's video surface is not included.
         guard let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count else { exit(code) }
+        let target = URL(fileURLWithPath: CommandLine.arguments[i + 1])
+        // A forgotten output name would otherwise write a picture over the file to open.
+        guard target.pathExtension.lowercased() == "png" else {
+            FileHandle.standardError.write(Data("--snapshot needs a .png file name\n".utf8))
+            exit(1)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            var saved = false
             if let w = NSApp.windows.first, let v = w.contentView, let layer = v.layer,
                let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width * w.backingScaleFactor),
                                           pixelsHigh: Int(v.bounds.height * w.backingScaleFactor), bitsPerSample: 8,
@@ -608,9 +615,9 @@ enum Bench {
                let ctx = NSGraphicsContext(bitmapImageRep: rep)?.cgContext {
                 ctx.scaleBy(x: w.backingScaleFactor, y: w.backingScaleFactor)
                 layer.render(in: ctx)
-                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+                saved = (try? rep.representation(using: .png, properties: [:])?.write(to: target, options: .atomic)) != nil
             }
-            exit(code)
+            exit(saved ? code : 1)
         }
     }
 
