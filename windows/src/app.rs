@@ -916,6 +916,9 @@ impl App {
                                 *last = Instant::now();
                             }
                             _ => {
+                                if let Some(p) = &self.player {
+                                    p.stop();
+                                }
                                 self.open_id += 1;
                                 self.path = None;
                                 self.content = Content::Compress { sources: vec![p], out: archive::Out::Zip, last: Instant::now() };
