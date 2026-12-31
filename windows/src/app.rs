@@ -956,6 +956,9 @@ impl App {
                                 *last = Instant::now();
                             }
                             _ => {
+                                if let Some(p) = &self.player {
+                                    p.stop();
+                                }
                                 self.open_id += 1;
                                 if let Some(p) = &self.player {
                                     p.stop();
