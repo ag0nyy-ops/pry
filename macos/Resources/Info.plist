@@ -25,11 +25,15 @@
 	<string>public.app-category.utilities</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>© 2026 Jay · MIT</string>
+	<key>CFBundleIconFile</key>
+	<string>pry</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Media</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>pry-video</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
@@ -80,8 +84,10 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Any file</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>pry-unknown</string>
 			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
+			<string>Editor</string>
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>

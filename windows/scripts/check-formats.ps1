@@ -29,11 +29,11 @@ $groups = [ordered]@{
     "Documents"        = @{ want = "document"; ext = "pdf doc docx xls xlsx ppt pptx odt ods odp rtf epub" }
     "Text and code"    = @{ want = "text"; ext = "txt md markdown log csv tsv json jsonl xml yaml yml toml ini cfg conf env plist rs swift py js mjs cjs ts tsx jsx css scss java kt c h cpp hpp cc cs go rb php pl lua r dart zig sh bash zsh ps1 bat cmd sql diff patch lock gitignore Dockerfile Makefile" }
     "3D"               = @{ want = "3d"; ext = "blend fbx gltf glb dae 3mf 3ds x3d wrl bvh abc usd usda usdc ply off obj stl usdz" }
-    "2D art and renders" = @{ want = "image"; ext = "xcf kra ora aseprite ase clip procreate sketch psb ai svgz dpx cin sgi" }
+    "2D art and renders" = @{ want = "art"; ext = "xcf kra ora aseprite ase clip procreate sketch psb ai svgz dpx cin sgi" }
     "Animation"        = @{ want = "animation"; ext = "lottie" }
     "Fallback"         = @{ want = "hex"; ext = "unknownbin" }
 }
-$later = @{ html = "v0.2"; image = "v0.4"; archive = "v0.4"; document = "v0.5"; "3d" = "v0.6"; animation = "v0.6" }
+$later = @{}
 
 function Find-Sample($ext, $group) {
     $names = @("sample.$ext", $ext, ".$ext")
@@ -53,7 +53,7 @@ foreach ($g in $groups.Keys) {
         $row = [ordered]@{ group = $g; ext = $ext; status = ""; reason = ""; window_ms = $null; first_audio_ms = $null; first_video_ms = $null }
         if (-not $file) {
             $row.status = "not supported"
-            $row.reason = if ($later[$want]) { "no sample yet; viewer planned for $($later[$want])" } else { "no sample: the bundled ffmpeg can't write one" }
+            $row.reason = if ($later[$want]) { "no sample yet; viewer planned for $($later[$want])" } elseif ($want -in "audio", "video") { "no sample: the bundled ffmpeg can't write one" } else { "no sample here (making one needs the app that writes it)" }
             $results += $row; continue
         }
         $json = & $Exe --bench $file | Out-String
@@ -64,6 +64,13 @@ foreach ($g in $groups.Keys) {
             "video" { $r.view -eq "video" -and $r.first_video_ms }
             "text"  { $r.view -eq "text" }
             "hex"   { $r.view -eq "hex" }
+            "html"  { $r.view -eq "html" -and $r.marks.page_loaded }
+            "image" { $r.view -eq "image" }
+            "archive" { $r.view -eq "archive" }
+            "3d" { $r.view -eq "3d" }
+            "art" { $r.view -eq "image" -or ($r.view -eq "document" -and $r.marks.page_loaded) }
+            "animation" { $r.view -eq "animation" -and $r.marks.page_loaded }
+            "document" { $r.view -eq "pdf" -or ($r.view -eq "document" -and $r.marks.page_loaded) }
             default { $false }
         }
         if ($ok) {
@@ -73,6 +80,13 @@ foreach ($g in $groups.Keys) {
                 "video" { "plays; first frame in $([math]::Round($r.first_video_ms)) ms" }
                 "text"  { "text view" }
                 "hex"   { "hex view" }
+                "html"  { "page view, scripts off; page ready at $([math]::Round($r.marks.page_loaded)) ms" }
+                "image" { "image view ($($r.detail -replace '^\d+ x \d+ ',''))" }
+                "archive" { "archive view ($($r.detail))" }
+                "3d" { "3d view ($($r.detail))" }
+                "art" { "image view ($($r.detail -replace '^\d+ x \d+ ',''))" }
+                "animation" { "lottie, light player (no expressions)" }
+                "document" { if ($r.view -eq "pdf") { "pdf, drawn by Windows ($($r.detail))" } else { "$($r.detail) as a page, scripts off" } }
             }
         } elseif ($r.view -eq "text" -or $r.view -eq "hex") {
             $row.status = "fallback only"

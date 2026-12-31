@@ -7,6 +7,10 @@ pub enum Kind {
     /// Audio or video, handed to libmpv. `audio_hint` is only a hint; the
     /// real decision (waveform or video) is made once mpv has the tracks.
     Media { audio_hint: bool },
+    /// A page for the HTML viewer: html, htm, xhtml, svg, mht, mhtml.
+    Html,
+    /// A picture for the image viewer (v0.4).
+    Image,
     /// Decodes as text.
     Text,
     /// Known binary format that this version can't render yet.
@@ -33,16 +37,40 @@ const VIDEO: Kind = Kind::Media { audio_hint: false };
 
 pub fn detect(head: &[u8], ext: &str) -> Detected {
     let ext = ext.to_ascii_lowercase();
+    // A source file that starts with "BM", "ID3" or "MZ" is still source.
+    if is_code_ext(&ext) && !head.is_empty() && looks_like_text(head) {
+        return Detected { kind: Kind::Text, name: "text" };
+    }
     if let Some(found) = by_magic(head) {
+        return as_image(found);
+    }
+    if let Some(found) = image_by_signature(head, &ext) {
         return found;
     }
     if looks_like_text(head) {
+        if crate::html::is_page(head, &ext) {
+            return Detected { kind: Kind::Html, name: "page" };
+        }
         return Detected { kind: Kind::Text, name: "text" };
     }
     if let Some(found) = by_extension(&ext) {
         return found;
     }
+    if crate::text::looks_like_legacy(head) {
+        return Detected { kind: Kind::Text, name: "text" };
+    }
     Detected { kind: Kind::Unknown, name: "binary" }
+}
+
+/// Extensions that are only ever source, config or plain text.
+fn is_code_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt" | "md" | "log" | "csv" | "tsv" | "json" | "jsonl" | "jsonc" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "env" | "properties"
+            | "rs" | "swift" | "py" | "pyw" | "js" | "mjs" | "cjs" | "jsx" | "tsx" | "css" | "scss" | "java" | "kt" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs"
+            | "go" | "rb" | "php" | "pl" | "lua" | "r" | "dart" | "zig" | "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd" | "sql" | "diff" | "patch" | "lock"
+            | "vue" | "svelte" | "gradle" | "cmake"
+    )
 }
 
 fn at(head: &[u8], off: usize, sig: &[u8]) -> bool {
@@ -293,6 +321,40 @@ pub fn looks_like_text(head: &[u8]) -> bool {
     bad * 1000 <= body.len().max(1)
 }
 
+/// Known image formats go to the image viewer; the rest of Binary stays hex.
+fn as_image(found: Detected) -> Detected {
+    let image = found.name.ends_with(" image") || matches!(found.name, "jpeg xl" | "ico" | "canon raw" | "jpeg 2000");
+    if found.kind == Kind::Binary && image {
+        Detected { kind: Kind::Image, name: found.name }
+    } else {
+        found
+    }
+}
+
+/// Images with no fixed magic, or magic that can look like text: binary
+/// netpbm, Radiance hdr, targa and camera raw by extension.
+fn image_by_signature(h: &[u8], ext: &str) -> Option<Detected> {
+    if (at(h, 0, b"P4") || at(h, 0, b"P5") || at(h, 0, b"P6") || at(h, 0, b"P7"))
+        && h.get(2).is_some_and(|c| c.is_ascii_whitespace())
+    {
+        return d(Kind::Image, "netpbm image");
+    }
+    if at(h, 0, b"#?RADIANCE") || at(h, 0, b"#?RGBE") {
+        return d(Kind::Image, "radiance hdr image");
+    }
+    const RAW: &[&str] = &[
+        "3fr", "ari", "arw", "bay", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "k25", "kdc", "mef", "mos",
+        "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
+    ];
+    if RAW.contains(&ext) {
+        return d(Kind::Image, "camera raw image");
+    }
+    if matches!(ext, "tga" | "icb" | "vda" | "vst") {
+        return d(Kind::Image, "targa image");
+    }
+    None
+}
+
 fn by_extension(ext: &str) -> Option<Detected> {
     const AUDIO_EXT: &[&str] = &[
         "ogg", "oga", "opus", "spx", "mka", "weba", "wma", "ape", "wv", "tta", "tak", "mpc", "ac3", "eac3", "dts",
@@ -360,14 +422,14 @@ mod tests {
         let m4a = b"\0\0\0\x20ftypM4A \0\0\x02\0";
         assert_eq!(kind(m4a, "mp4"), AUDIO);
         let heic = b"\0\0\0\x18ftypheic\0\0\0\0";
-        assert_eq!(kind(heic, "mp4"), Kind::Binary);
+        assert_eq!(kind(heic, "mp4"), Kind::Image);
     }
 
     #[test]
     fn riff_variants() {
         assert_eq!(kind(b"RIFF\0\0\0\0WAVEfmt ", "x"), AUDIO);
         assert_eq!(kind(b"RIFF\0\0\0\0AVI LIST", "x"), VIDEO);
-        assert_eq!(kind(b"RIFF\0\0\0\0WEBPVP8 ", "avi"), Kind::Binary);
+        assert_eq!(kind(b"RIFF\0\0\0\0WEBPVP8 ", "avi"), Kind::Image);
     }
 
     #[test]
@@ -399,7 +461,7 @@ mod tests {
     #[test]
     fn wrong_extension_still_detected() {
         assert_eq!(kind(b"fLaC\0\0\0\x22", "jpg"), AUDIO);
-        assert_eq!(kind(b"\x89PNG\r\n\x1a\n\0\0", "mp3"), Kind::Binary);
+        assert_eq!(kind(b"\x89PNG\r\n\x1a\n\0\0", "mp3"), Kind::Image);
         assert_eq!(kind(b"MZ\x90\0\x03\0\0\0", "txt"), Kind::Binary);
         assert_eq!(kind(b"%PDF-1.7\n", "mkv"), Kind::Binary);
     }
@@ -437,6 +499,15 @@ mod tests {
         assert!(!looks_like_text(&[0, 1, 2, 3, 4, 5]));
         assert!(!looks_like_text(&[0xC3, 0x28, b'a', b'b', b'c', b'd']));
         assert_eq!(kind(b"", "bin"), Kind::Text);
+    }
+
+    #[test]
+    fn source_and_old_text_are_text() {
+        assert_eq!(kind(b"BM notes for Monday\r\n", "txt"), Kind::Text);
+        assert_eq!(kind(b"ID3 tags, explained\n", "md"), Kind::Text);
+        assert_eq!(kind(b"MZ_PATH=/x\n", "env"), Kind::Text);
+        // Windows-1252, not UTF-8.
+        assert_eq!(kind(b"caf\xE9 cr\xE8me\r\n", ""), Kind::Text);
     }
 
     #[test]

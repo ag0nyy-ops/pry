@@ -1,0 +1,111 @@
+# pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+"""Writes the licence texts of every Rust crate compiled into pry.exe.
+
+    python scripts/third-party-licenses.py [out.txt]
+
+Run from windows/ after `cargo fetch`. It asks cargo which crates the
+Windows build uses (normal and build dependencies, not dev ones), then
+copies each crate's own LICENSE / COPYING / NOTICE files into one text
+file for the release zip (default: vendor/THIRD-PARTY-LICENSES.txt).
+MIT, BSD and Apache-2.0 all require these texts to travel with the binary.
+
+It exits 1 if a crate ships no licence file, or if a crate's licence isn't
+one of the permissive ones THIRD_PARTY_NOTICES.md lists, so a new
+dependency can't slip a copyleft licence into a release unnoticed.
+"""
+import json
+import os
+import subprocess
+import sys
+
+TARGET = "x86_64-pc-windows-msvc"
+# Every licence expression in the tree must offer at least one of these.
+PERMISSIVE = {
+    "MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib",
+    "Unlicense", "Unicode-3.0", "CC0-1.0", "0BSD", "BSL-1.0", "bzip2-1.0.6",
+}
+# Crates offered under a choice that includes a copyleft licence: pry takes
+# the permissive one, recorded here so the choice is written down.
+ELECTED = {"self_cell": "Apache-2.0"}
+# Crates whose licence text is in the repo because the crate doesn't carry it.
+EXTRA = {"webview2-com-sys": "licenses/WebView2-SDK-LICENSE.txt"}
+NAMES = ("license", "licence", "copying", "notice", "copyright", "unlicense")
+# Some crates (often parts of a bigger workspace) publish no licence file.
+# For those the standard text of their declared licence is used, with the
+# crate's authors (or its repository) as the copyright holder.
+FALLBACK = {"MIT": "licenses/MIT.txt", "Apache-2.0": "licenses/Apache-2.0.txt"}
+
+
+def ok_expr(expr):
+    if not expr:
+        return False
+    for alt in expr.replace("(", " ").replace(")", " ").replace("/", " OR ").split(" OR "):
+        parts = [p.strip() for p in alt.split(" AND ") if p.strip()]
+        if parts and all(p in PERMISSIVE for p in parts):
+            return True
+    return False
+
+
+def main():
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "vendor", "THIRD-PARTY-LICENSES.txt")
+    meta = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", TARGET], cwd=here))
+    nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+    pkgs = {p["id"]: p for p in meta["packages"]}
+    root = meta["resolve"]["root"]
+    used, todo = set(), [root]
+    while todo:
+        i = todo.pop()
+        if i in used:
+            continue
+        used.add(i)
+        for d in nodes[i]["deps"]:
+            if any(k["kind"] in (None, "build") for k in d["dep_kinds"]):
+                todo.append(d["pkg"])
+    used.discard(root)
+
+    problems, chunks, fallbacks = [], [], 0
+    for i in sorted(used, key=lambda i: (pkgs[i]["name"], pkgs[i]["version"])):
+        p = pkgs[i]
+        name, ver, lic = p["name"], p["version"], p.get("license") or ""
+        if not ok_expr(lic):
+            problems.append(f"{name} {ver}: licence '{lic}' isn't in the permissive list")
+        d = os.path.dirname(p["manifest_path"])
+        files = sorted(f for f in os.listdir(d)
+                       if f.lower().startswith(NAMES) and os.path.isfile(os.path.join(d, f)))
+        texts = [(f, open(os.path.join(d, f), encoding="utf-8", errors="replace").read()) for f in files]
+        if name in EXTRA:
+            f = os.path.join(here, EXTRA[name])
+            texts.append((os.path.basename(f), open(f, encoding="utf-8").read()))
+        if not texts:
+            pick = next((k for k in FALLBACK if k in lic.replace("(", " ").replace(")", " ").split()), None)
+            if pick is None:
+                problems.append(f"{name} {ver}: no licence file in the crate and no standard text for '{lic}'")
+            else:
+                holders = ", ".join(a.split(" <")[0] for a in p.get("authors", [])) \
+                    or f"the {name} authors ({p.get('repository') or 'crates.io'})"
+                t = open(os.path.join(here, FALLBACK[pick]), encoding="utf-8").read().replace("{holders}", holders)
+                texts.append((f"{pick} (standard text; the crate ships no licence file)", t))
+                fallbacks += 1
+        head = f"{name} {ver}\nLicense: {lic}"
+        if name in ELECTED:
+            head += f" (used under {ELECTED[name]})"
+        if p.get("repository"):
+            head += f"\nSource: {p['repository']}"
+        body = "\n\n".join(f"--- {f} ---\n{t.strip()}" for f, t in texts)
+        chunks.append(f"{'=' * 78}\n{head}\n\n{body}\n")
+
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("Third-party licences for the Rust crates compiled into pry.exe.\n"
+                 "Generated by scripts/third-party-licenses.py. See THIRD_PARTY_NOTICES.md.\n\n")
+        fh.write("\n".join(chunks))
+    print(f"{len(used)} crates -> {out} ({fallbacks} with a standard licence text)")
+    for m in problems:
+        print(f"problem: {m}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

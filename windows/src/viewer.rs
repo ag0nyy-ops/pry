@@ -69,7 +69,13 @@ pub struct Viewer {
     scroll_px: f32,
     /// One plain line shown above the rows, e.g. why media failed.
     pub banner: Option<String>,
+    /// Factor on the 13 px row font (the bar's zoom).
+    pub zoom: f32,
+    /// Bytes per hex row. Change it with [`Viewer::set_hex_width`].
+    hex_width: usize,
 }
+
+const FONT_PX: f32 = 13.0;
 
 impl Viewer {
     pub fn new(src: Source, mode: Mode, repaint: impl Fn() + Send + 'static) -> Viewer {
@@ -88,16 +94,27 @@ impl Viewer {
                 .spawn(move || build_index(&src, &index, &stop, repaint))
                 .ok();
         }
-        Viewer { src, mode, index, stop, top: 0, scroll_px: 0.0, banner: None }
+        Viewer { src, mode, index, stop, top: 0, scroll_px: 0.0, banner: None, zoom: 1.0, hex_width: 16 }
     }
 
     pub fn len(&self) -> usize {
         self.src.bytes().len()
     }
 
+    /// Changes bytes per hex row, keeping the byte at the top in view.
+    pub fn set_hex_width(&mut self, width: usize) {
+        let width = width.max(1);
+        if width == self.hex_width {
+            return;
+        }
+        let offset = self.top * self.hex_width as u64;
+        self.top = offset / width as u64;
+        self.hex_width = width;
+    }
+
     fn total_rows(&self) -> u64 {
         match self.mode {
-            Mode::Hex => (self.len() as u64).div_ceil(16).max(1),
+            Mode::Hex => (self.len() as u64).div_ceil(self.hex_width as u64).max(1),
             Mode::Text => {
                 let ix = self.index.lock().unwrap();
                 ix.lines.max(1)
@@ -106,7 +123,7 @@ impl Viewer {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let font = FontId::monospace(13.0);
+        let font = FontId::monospace(FONT_PX * self.zoom);
         let row_h = ui.fonts_mut(|f| f.row_height(&font)).ceil() + 2.0;
         let pad = 10.0;
         let mut body = rect.shrink2(Vec2::new(pad, 6.0));
@@ -198,20 +215,22 @@ impl Viewer {
     fn hex_rows(&self, top: u64, count: u64) -> Vec<(Option<String>, String)> {
         let bytes = self.src.bytes();
         let width = if bytes.len() > u32::MAX as usize { 12 } else { 8 };
+        let per_row = self.hex_width;
         let mut out = Vec::with_capacity(count as usize);
         for r in top..top + count {
-            let start = (r * 16) as usize;
+            let start = r as usize * per_row;
             if start >= bytes.len() && !(start == 0 && bytes.is_empty()) {
                 break;
             }
-            let chunk = &bytes[start.min(bytes.len())..(start + 16).min(bytes.len())];
+            let chunk = &bytes[start.min(bytes.len())..(start + per_row).min(bytes.len())];
             let mut s = format!("{start:0width$x}  ");
-            for i in 0..16 {
+            for i in 0..per_row {
                 match chunk.get(i) {
                     Some(b) => s.push_str(&format!("{b:02x} ")),
                     None => s.push_str("   "),
                 }
-                if i == 7 {
+                // An extra space after every 8 bytes, between groups.
+                if i % 8 == 7 && i + 1 < per_row {
                     s.push(' ');
                 }
             }
@@ -362,6 +381,27 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows[0].1.starts_with("00000000  00 01 02 03 04 05 06 07  08 09"));
         assert!(rows[1].1.starts_with("00000010  10 11 12 13"));
+    }
+
+    #[test]
+    fn hex_width_changes_rows_and_keeps_place() {
+        let mut v = Viewer::new(Source::Owned((0u8..=255).collect()), Mode::Hex, || {});
+        v.set_hex_width(8);
+        assert_eq!(v.total_rows(), 32);
+        assert_eq!(v.hex_rows(1, 1)[0].1, "00000008  08 09 0a 0b 0c 0d 0e 0f  ........");
+        v.set_hex_width(32);
+        assert_eq!(v.total_rows(), 8);
+        let row = &v.hex_rows(0, 1)[0].1;
+        assert!(row.starts_with("00000000  00 01 02 03 04 05 06 07  08 "));
+        assert!(row.contains("17  18 19"), "groups of 8: {row}");
+        // The byte at the top stays in view: row 5 at 16 wide is byte 80,
+        // which is row 2 (byte 64) at 32 wide, then row 8 at 8 wide.
+        v.set_hex_width(16);
+        v.top = 5;
+        v.set_hex_width(32);
+        assert_eq!(v.top, 2);
+        v.set_hex_width(8);
+        assert_eq!(v.top, 8);
     }
 
     #[test]

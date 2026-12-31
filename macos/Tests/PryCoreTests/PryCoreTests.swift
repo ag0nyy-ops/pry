@@ -108,4 +108,154 @@ final class LineIndexTests: XCTestCase {
         XCTAssertTrue(Hex.row(0, in: d).hasPrefix("0000000000  48 65 6c 6c 6f 2c 20 70  72 79 21"))
         XCTAssertTrue(Hex.row(0, in: d).hasSuffix("Hello, pry!"))
     }
+
+    func testHexWidths() {
+        let d = Data((0..<40).map { UInt8($0 + 0x41) })
+        XCTAssertEqual(Hex.rowCount(d.count, width: 8), 5)
+        XCTAssertEqual(Hex.rowCount(d.count, width: 32), 2)
+        for w in QuickActions.hexWidths {
+            // Every full row has the same length, and the ASCII column starts at the same place in a short row.
+            XCTAssertEqual(Hex.row(0, in: d, width: w).count, Hex.rowLength(width: w))
+            let last = Hex.row(Hex.rowCount(d.count, width: w) - 1, in: d, width: w)
+            let asciiStart = Hex.rowLength(width: w) - w
+            XCTAssertEqual(last.dropFirst(asciiStart - 1).first, " ")
+        }
+        XCTAssertTrue(Hex.row(1, in: d, width: 8).hasPrefix("0000000008  49 4a 4b 4c 4d 4e 4f 50  IJKLMNOP"))
+        XCTAssertTrue(Hex.row(0, in: d, width: 32).contains("48  49"))   // gap after every 8 bytes
+        XCTAssertEqual(Hex.row(0, in: d, width: 16), Hex.row(0, in: d))
+    }
+}
+
+final class QuickActionsTests: XCTestCase {
+    func testDefaultsAreNeutral() {
+        let q = QuickActions()
+        XCTAssertEqual(q.speedValue, 1)
+        XCTAssertEqual(q.zoomValue, 1)
+        XCTAssertEqual(q.hexWidth, 16)
+        XCTAssertFalse(q.looping)
+        XCTAssertTrue(QuickActions.hexWidths.contains(QuickActions.hexWidthDefault))
+    }
+
+    func testSpeedStepsStopAtHalfAndDouble() {
+        var q = QuickActions()
+        XCTAssertTrue(q.stepSpeed(-1))
+        XCTAssertEqual(q.speedValue, 0.75)
+        XCTAssertTrue(q.stepSpeed(-1))
+        XCTAssertFalse(q.stepSpeed(-1))
+        XCTAssertFalse(q.canSlowDown)
+        XCTAssertEqual(q.speedValue, 0.5)
+        for _ in 0..<20 { q.stepSpeed(1) }
+        XCTAssertEqual(q.speedValue, 2)
+        XCTAssertFalse(q.canSpeedUp)
+        XCTAssertTrue(q.resetSpeed())
+        XCTAssertFalse(q.resetSpeed())
+        XCTAssertEqual(q.speedValue, 1)
+    }
+
+    func testZoomStepsAndResets() {
+        var q = QuickActions()
+        XCTAssertTrue(q.stepZoom(1))
+        XCTAssertEqual(QuickActions.zoomLabel(q.zoomValue), "110%")
+        for _ in 0..<20 { q.stepZoom(-1) }
+        XCTAssertEqual(QuickActions.zoomLabel(q.zoomValue), "70%")
+        XCTAssertFalse(q.canZoomOut)
+        XCTAssertTrue(q.resetZoom())
+        XCTAssertEqual(QuickActions.zoomLabel(q.zoomValue), "100%")
+    }
+
+    func testLabels() {
+        XCTAssertEqual(QuickActions.speedLabel(1), "1x")
+        XCTAssertEqual(QuickActions.speedLabel(0.75), "0.75x")
+        XCTAssertEqual(QuickActions.speedLabel(1.5), "1.5x")
+        XCTAssertEqual(QuickActions.speedLabel(2), "2x")
+        XCTAssertEqual(QuickActions.zoomLabel(1.25), "125%")
+    }
+
+    func testHexTopKeepsTheSameByte() {
+        // Row 10 at 16 bytes starts at byte 160: row 20 at 8, row 5 at 32.
+        XCTAssertEqual(QuickActions.hexTop(10, from: 16, to: 8), 20)
+        XCTAssertEqual(QuickActions.hexTop(10, from: 16, to: 32), 5)
+    }
+}
+
+final class TextFileTests: XCTestCase {
+    func testEveryEncodingRoundTrips() throws {
+        let cases: [([UInt8], TextEncoding)] = [
+            (Array("A=1\r\nB=2\n".utf8), .utf8),
+            ([0xEF, 0xBB, 0xBF] + Array("hi\r\n".utf8), .utf8BOM),
+            ([0xFF, 0xFE, 0x68, 0, 0x0D, 0, 0x0A, 0], .utf16LE),
+            ([0xFE, 0xFF, 0, 0x68], .utf16BE),
+            ([0x63, 0x61, 0x66, 0xE9, 0x20, 0x80, 0x81, 0x0A], .windows1252),
+        ]
+        for (bytes, encoding) in cases {
+            let file = try XCTUnwrap(TextFile.decode(Data(bytes)), "\(encoding)")
+            XCTAssertEqual(file.encoding, encoding)
+            XCTAssertEqual(try TextFile.encode(file.text, file.encoding), Data(bytes))
+        }
+    }
+
+    func testBinaryIsNotText() {
+        XCTAssertNil(TextFile.decode(Data([0x7F, 0x45, 0x4C, 0x46, 0, 0, 0xFF])))
+        XCTAssertNil(TextFile.decode(Data(Array("ok".utf8) + [0] + Array("nul".utf8))))
+    }
+
+    func testNewline() {
+        XCTAssertEqual(TextFile.newline(of: "a\r\nb\r\n"), "\r\n")
+        XCTAssertEqual(TextFile.newline(of: "a\nb\n"), "\n")
+    }
+
+    func testSaveKeepsPermissionsAndFollowsSymlinks() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("pry-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let env = dir.appendingPathComponent(".env"), link = dir.appendingPathComponent("link.env")
+        try Data("A=1\n".utf8).write(to: env)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: env.path)
+        try fm.createSymbolicLink(at: link, withDestinationURL: env)
+        try TextFile.save("A=2\n", .utf8, to: link)
+        XCTAssertEqual(try String(contentsOf: env, encoding: .utf8), "A=2\n")
+        XCTAssertEqual(try fm.attributesOfItem(atPath: env.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), env.path)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), [".env", "link.env"])
+    }
+
+    func testHighlightFindsKeysAndComments() {
+        let env = Highlight.forFile(".env")!.spans("# note\nAPI_KEY=abc\n")
+        XCTAssertEqual(env.first?.shade, .comment)
+        XCTAssertTrue(env.contains { $0.shade == .key && $0.range.length == 7 })
+        XCTAssertTrue(Highlight.forFile("main.swift")!.spans("let x = 1 // hi").contains { $0.shade == .comment })
+        XCTAssertNil(Highlight.forFile("notes.xyz"))
+    }
+
+    func testSourceFilesThatLookLikeMediaAreText() {
+        XCTAssertEqual(Detect.kind(header: Array("ID3 parser notes\n".utf8), ext: "md"), .text)
+        XCTAssertEqual(Detect.kind(header: [0xFF, 0xFE, 0x68, 0x00], ext: "txt"), .text)
+    }
+}
+
+final class ClipTests: XCTestCase {
+    func testMarksStayInOrder() {
+        var m = ClipMarks()
+        XCTAssertNil(m.range(duration: 60))
+        m.setEnd(10)
+        XCTAssertEqual(m.range(duration: 60)?.end, 10)
+        m.setStart(20)
+        XCTAssertNil(m.end)
+        m.setEnd(5)
+        XCTAssertNil(m.start)
+    }
+
+    func testClipIsACopyThatNeverOverwrites() throws {
+        let a = Clip.arguments(input: URL(fileURLWithPath: "/v/a.mkv"), output: URL(fileURLWithPath: "/v/o.mkv"), start: 5, length: 2.5, exact: false)
+        XCTAssertTrue(a.contains("-n"))
+        XCTAssertTrue(a.contains("copy"))
+        XCTAssertLessThan(try XCTUnwrap(a.firstIndex(of: "-ss")), try XCTUnwrap(a.firstIndex(of: "-i")))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data().write(to: dir.appendingPathComponent("a clip.mkv"))
+        XCTAssertEqual(Clip.unusedURL(in: dir, stem: "a clip", ext: "mkv").lastPathComponent, "a clip (1).mkv")
+        XCTAssertEqual(Clip.stamp(61.25), "1:01.2")
+    }
 }
