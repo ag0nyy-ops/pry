@@ -231,12 +231,14 @@ final class Viewer: ObservableObject {
             // Text up to 10 MB opens in the editor; its bytes are read here, off the main thread.
             var file: (text: String, encoding: TextEncoding, disk: Data)?
             var binaryAfterAll = false
+            var tooWide = false
             if kind == .text, TextFile.size(of: url) <= TextFile.maxEditBytes, let data = try? Data(contentsOf: url) {
-                if let d = TextFile.decode(data) { file = (d.text, d.encoding, data) }
+                if TextFile.hasLine(over: TextFile.maxEditLine, in: data) { tooWide = true }
+                else if let d = TextFile.decode(data) { file = (d.text, d.encoding, data) }
                 // A text-looking start with NUL bytes further in is a binary file.
                 else if data.contains(0), !header.starts(with: [0xFF, 0xFE]), !header.starts(with: [0xFE, 0xFF]) { binaryAfterAll = true }
             }
-            let asHex = binaryAfterAll
+            let asHex = binaryAfterAll, longLines = tooWide
             DispatchQueue.main.async {
                 guard gen == self.generation else { return }
                 Bench.set("kind", kind.rawValue)
@@ -248,6 +250,7 @@ final class Viewer: ObservableObject {
                     self.show(engine.make(url: url, audio: kind == .audio, host: self.host))
                 case .text:
                     if let file { self.showEditor(url, file.text, file.encoding, file.disk) }
+                    else if longLines { self.showBanner("Lines too long to edit, shown read-only.", url: url, hex: false) }
                     else { self.show(self.makeRows(url: url, hex: asHex)) }
                 case .binary:
                     if Self.quickLookable(url) { self.showPreview(url) }
@@ -264,7 +267,7 @@ final class Viewer: ObservableObject {
     }
 
     /// One line on top, and the file's bytes under it when it can be read.
-    private func showBanner(_ message: String, url: URL?) {
+    private func showBanner(_ message: String, url: URL?, hex: Bool = true) {
         let v = NSView()
         let label = NSTextField(labelWithString: message)
         label.textColor = .lightGray
@@ -272,8 +275,9 @@ final class Viewer: ObservableObject {
         label.lineBreakMode = .byTruncatingTail
         v.addSubview(label)
         var rows: RowsView?
-        if let url { rows = makeRows(url: url, hex: true); v.addSubview(rows!) }
+        if let url { rows = makeRows(url: url, hex: hex); v.addSubview(rows!) }
         show(v)
+        if !hex { DispatchQueue.main.async { Bench.mark("rows_ms"); Bench.finish() } }
         let b = content.bounds, lh: CGFloat = 28
         label.frame = NSRect(x: 12, y: b.height - lh + 6, width: b.width - 24, height: 18)
         label.autoresizingMask = [.width, .minYMargin]

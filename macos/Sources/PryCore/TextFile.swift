@@ -118,6 +118,17 @@ public enum TextFile {
         (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? Int.max
     }
 
+    /// A longer line than this makes the editor's layout stall the app.
+    public static let maxEditLine = 200_000
+
+    public static func hasLine(over limit: Int, in data: Data) -> Bool {
+        var n = 0
+        for b in data {
+            if b == 0x0A { n = 0 } else { n += 1; if n > limit { return true } }
+        }
+        return false
+    }
+
     /// Whether what is on disk is no longer what was read or last written. A deleted file counts.
     public static func changed(_ url: URL, since loaded: Data) -> Bool {
         (try? Data(contentsOf: url.resolvingSymlinksInPath())) != loaded

@@ -102,6 +102,34 @@ final class LineIndexTests: XCTestCase {
         XCTAssertEqual(idx.line(1), "café")
     }
 
+    func testLongLinesGoOnInTheNextRow() {
+        let long = "a" + String(repeating: "é", count: 20_000)
+        let idx = LineIndex(data: Data((long + "\nlast\n").utf8))
+        while idx.scan(chunk: 100) {}
+        var joined = ""
+        for i in 0..<idx.lineCount {
+            joined += idx.line(i)
+            if idx.endsLine(i) { joined += "\n" }
+        }
+        XCTAssertEqual(joined, long + "\nlast\n")
+        XCTAssertEqual(idx.lineCount, 4)   // 40,001 bytes in three rows, then "last"
+    }
+
+    func testUTF16Lines() {
+        for (bom, encoding) in [([0xFF, 0xFE] as [UInt8], String.Encoding.utf16LittleEndian), ([0xFE, 0xFF], .utf16BigEndian)] {
+            let body = "one\r\n\u{0A0A} two\nthree"
+            let idx = LineIndex(data: Data(bom) + body.data(using: encoding)!)
+            while idx.scan() {}
+            XCTAssertEqual(idx.lineCount, 3)
+            XCTAssertEqual((0..<3).map { idx.line($0) }, ["one", "\u{0A0A} two", "three"])
+        }
+    }
+
+    func testVeryLongLineIsFound() {
+        XCTAssertFalse(TextFile.hasLine(over: 4, in: Data("abcd\nabcd\n".utf8)))
+        XCTAssertTrue(TextFile.hasLine(over: 4, in: Data("ab\nabcde".utf8)))
+    }
+
     func testHexRow() {
         let d = Data("Hello, pry!".utf8)
         XCTAssertEqual(Hex.rowCount(d.count), 1)
