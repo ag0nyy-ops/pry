@@ -32,14 +32,7 @@ import PryShared
         self.url = url
         self.host = host
         host.benchMark("media_ms")
-        // CI runners have no screen, so the sample check names a dummy video
-        // output (PRY_VOUT, read only with --bench) for video to decode there.
-        if host.benchOn, let vout = ProcessInfo.processInfo.environment["PRY_VOUT"] {
-            player = VLCMediaPlayer(options: ["--play-and-pause", "--vout=\(vout)"])
-            player.drawable = video
-        } else {
-            player = VLCMediaPlayer(videoView: video)
-        }
+        player = VLCMediaPlayer(videoView: video)
         super.init(frame: .zero)
         for v in [video, wave, timeline] as [NSView] { addSubview(v) }
         video.backColor = .black
