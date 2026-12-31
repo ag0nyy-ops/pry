@@ -34,6 +34,12 @@ pub const CSP: &str = "default-src 'none'; script-src 'none'; img-src 'self' dat
 /// the animation fetched as JSON data, images only as data: URIs.
 pub const LOTTIE_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
+/// The CSP stops requests, but Chromium can still resolve a name and open a
+/// connection ahead of one (a blocked iframe does). No host resolves, so there
+/// is nothing to connect to; pry.localhost is answered before the network.
+/// The first part is wry's default, which setting any argument replaces.
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --host-resolver-rules=\"MAP * ~NOTFOUND\"";
+
 const LOTTIE_PAGE: &str = "<!doctype html><meta charset=utf-8><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#a{width:100%;height:100%}</style><div id=a></div><script src=/__pry/lottie.js></script><script src=/__pry/start.js></script>";
 
 const LOTTIE_START: &str = "fetch('/__pry/anim.json').then(r=>r.json()).then(d=>lottie.loadAnimation({container:document.getElementById('a'),renderer:'svg',loop:true,autoplay:true,animationData:d}));";
@@ -756,7 +762,8 @@ impl View {
                 // Always handled here, so WebView2 never navigates to a file.
                 true
             })
-            .with_browser_accelerator_keys(true);
+            .with_browser_accelerator_keys(true)
+            .with_additional_browser_args(BROWSER_ARGS);
         // JavaScript stays off for every page and document. Only the Lottie
         // wrapper runs script: pry's pinned player and starter, under LOTTIE_CSP.
         let builder = if scripts { builder } else { builder.with_javascript_disabled() };
