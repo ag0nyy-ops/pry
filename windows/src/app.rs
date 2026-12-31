@@ -290,6 +290,7 @@ impl App {
             _ => 0,
         };
         win::style_main_window(hwnd);
+        win::guard_shutdown(hwnd);
         cc.egui_ctx.set_fonts(system_fonts());
         // Ctrl+= and Ctrl+- zoom the text and hex views, not the whole UI.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -2064,6 +2065,7 @@ impl eframe::App for App {
         if let Some(r) = strip {
             self.timeline_ui(ui, r);
         }
+        win::set_unsaved(self.hwnd, matches!(&self.content, Content::Editor(e) if e.dirty));
         self.bench_tick(&ctx);
         if self.hide_stage == 1 {
             // This empty frame is what the window shows next time; hide on

@@ -1,44 +1,98 @@
 // pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
-//! Text and hex views over a memory-mapped file.
+//! Text and hex views read straight from the file.
 //!
-//! Nothing is read up front. Only the rows on screen are decoded each frame.
-//! Text needs line positions, so a background thread scans the map once and
+//! Nothing is read up front. Only the rows on screen are read and decoded each
+//! frame. The file isn't memory-mapped: a mapping would stop other programs
+//! from rewriting it, and crashes the app if a drive or share goes away.
+//! Text needs line positions, so a background thread scans the file once and
 //! keeps a sparse index (every 256th line start); a row is found by jumping
 //! to the nearest checkpoint and scanning forward. A 4 GB file costs a few MB
 //! of index and opens instantly; the scrollbar grows while the scan runs.
 
+use std::borrow::Cow;
 use std::fs::File;
+use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Vec2};
-use memmap2::Mmap;
 
 pub enum Source {
-    /// The map plus the file it came from, so the line indexer can stream
-    /// through it with plain reads instead of faulting in every page.
-    Map(Mmap, File),
+    /// The open file and its length when it was opened.
+    File(File, usize),
     Owned(Vec<u8>),
 }
 
 impl Source {
-    pub fn bytes(&self) -> &[u8] {
+    pub fn len(&self) -> usize {
         match self {
-            Source::Map(m, _) => m,
-            Source::Owned(v) => v,
+            Source::File(_, len) => *len,
+            Source::Owned(v) => v.len(),
+        }
+    }
+
+    /// Up to `n` bytes at `off`: fewer at the end, or if the file has since
+    /// shrunk or can't be read any more.
+    fn read(&self, off: usize, n: usize) -> Cow<'_, [u8]> {
+        let n = n.min(self.len().saturating_sub(off));
+        match self {
+            Source::Owned(v) => Cow::Borrowed(&v[off.min(v.len())..off.min(v.len()) + n]),
+            Source::File(f, _) => {
+                let mut buf = vec![0; n];
+                let mut got = 0;
+                while got < n {
+                    match f.seek_read(&mut buf[got..], (off + got) as u64) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => got += k,
+                    }
+                }
+                buf.truncate(got);
+                Cow::Owned(buf)
+            }
         }
     }
 
     pub fn open(path: &Path) -> std::io::Result<Source> {
         let f = File::open(path)?;
-        if f.metadata()?.len() == 0 {
-            return Ok(Source::Owned(Vec::new()));
+        let len = usize::try_from(f.metadata()?.len()).unwrap_or(usize::MAX);
+        Ok(Source::File(f, len))
+    }
+}
+
+/// Reads forward through a source one block at a time.
+struct Blocks<'a> {
+    src: &'a Source,
+    start: usize,
+    block: Cow<'a, [u8]>,
+}
+
+impl<'a> Blocks<'a> {
+    fn new(src: &'a Source) -> Blocks<'a> {
+        Blocks { src, start: 0, block: Cow::Borrowed(&[]) }
+    }
+
+    /// The bytes from `pos` to the end of the block that holds it.
+    fn from(&mut self, pos: usize) -> &[u8] {
+        if pos < self.start || pos >= self.start + self.block.len() {
+            self.start = pos;
+            self.block = self.src.read(pos, 64 << 10);
         }
-        // Safety: the file may change under us; we only ever read bytes and
-        // never trust them for memory safety, so a torn read is just garbage.
-        let map = unsafe { Mmap::map(&f)? };
-        Ok(Source::Map(map, f))
+        &self.block[(pos - self.start).min(self.block.len())..]
+    }
+
+    /// Where the next line break at or after `pos` is, else the end.
+    fn newline(&mut self, mut pos: usize) -> usize {
+        loop {
+            let chunk = self.from(pos);
+            if chunk.is_empty() {
+                return self.src.len();
+            }
+            if let Some(n) = memchr::memchr(b'\n', chunk) {
+                return pos + n;
+            }
+            pos += chunk.len();
+        }
     }
 }
 
@@ -80,7 +134,8 @@ const FONT_PX: f32 = 13.0;
 impl Viewer {
     pub fn new(src: Source, mode: Mode, repaint: impl Fn() + Send + 'static) -> Viewer {
         // UTF-16 text (with a BOM) is converted once, if it's not huge.
-        let src = match (&mode, utf16_text(src.bytes())) {
+        let utf16 = mode == Mode::Text && src.len() <= UTF16_LIMIT && matches!(&*src.read(0, 2), [0xFF, 0xFE] | [0xFE, 0xFF]);
+        let src = match (&mode, utf16.then(|| utf16_text(&src.read(0, src.len()))).flatten()) {
             (Mode::Text, Some(s)) => Source::Owned(s.into_bytes()),
             _ => src,
         };
@@ -98,7 +153,7 @@ impl Viewer {
     }
 
     pub fn len(&self) -> usize {
-        self.src.bytes().len()
+        self.src.len()
     }
 
     /// Changes bytes per hex row, keeping the byte at the top in view.
@@ -213,16 +268,19 @@ impl Viewer {
     }
 
     fn hex_rows(&self, top: u64, count: u64) -> Vec<(Option<String>, String)> {
-        let bytes = self.src.bytes();
-        let width = if bytes.len() > u32::MAX as usize { 12 } else { 8 };
+        let len = self.src.len();
+        let width = if len > u32::MAX as usize { 12 } else { 8 };
         let per_row = self.hex_width;
+        let first = top as usize * per_row;
+        let shown = self.src.read(first, count as usize * per_row);
         let mut out = Vec::with_capacity(count as usize);
         for r in top..top + count {
             let start = r as usize * per_row;
-            if start >= bytes.len() && !(start == 0 && bytes.is_empty()) {
+            if start >= len && !(start == 0 && len == 0) {
                 break;
             }
-            let chunk = &bytes[start.min(bytes.len())..(start + per_row).min(bytes.len())];
+            let at = start - first;
+            let chunk = &shown[at.min(shown.len())..(at + per_row).min(shown.len())];
             let mut s = format!("{start:0width$x}  ");
             for i in 0..per_row {
                 match chunk.get(i) {
@@ -242,7 +300,8 @@ impl Viewer {
     }
 
     fn text_rows(&self, top: u64, count: u64) -> Vec<(Option<String>, String)> {
-        let bytes = self.src.bytes();
+        let len = self.src.len();
+        let mut blocks = Blocks::new(&self.src);
         let start = {
             let ix = self.index.lock().unwrap();
             let k = ((top / STRIDE) as usize).min(ix.checkpoints.len() - 1);
@@ -250,18 +309,15 @@ impl Viewer {
         };
         let (mut pos, mut line) = (start.0 as usize, start.1);
         // Walk forward from the checkpoint to the first visible line.
-        while line < top && pos < bytes.len() {
-            match memchr::memchr(b'\n', &bytes[pos..]) {
-                Some(n) => pos += n + 1,
-                None => pos = bytes.len(),
-            }
+        while line < top && pos < len {
+            pos = (blocks.newline(pos) + 1).min(len);
             line += 1;
         }
         let mut out = Vec::with_capacity(count as usize);
-        while (out.len() as u64) < count && (pos < bytes.len() || (pos == 0 && line == 0)) {
-            let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |n| pos + n);
-            let raw = &bytes[pos..end.min(pos + MAX_LINE_BYTES)];
-            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        while (out.len() as u64) < count && (pos < len || (pos == 0 && line == 0)) {
+            let end = blocks.newline(pos);
+            let raw = self.src.read(pos, (end - pos).min(MAX_LINE_BYTES));
+            let raw = raw.strip_suffix(b"\r").unwrap_or(&raw);
             let mut text = String::from_utf8_lossy(raw).replace('\t', "    ");
             if end - pos > MAX_LINE_BYTES {
                 text.push_str(" …");
@@ -269,7 +325,7 @@ impl Viewer {
             out.push((Some(format!("{}", line + 1)), text));
             line += 1;
             pos = end + 1;
-            if bytes.is_empty() {
+            if len == 0 {
                 break;
             }
         }
@@ -294,8 +350,7 @@ fn utf16_text(b: &[u8]) -> Option<String> {
 }
 
 fn build_index(src: &Source, index: &Mutex<LineIndex>, stop: &AtomicBool, repaint: impl Fn()) {
-    use std::os::windows::fs::FileExt;
-    let len = src.bytes().len();
+    let len = src.len();
     let mut buf = vec![0u8; 1 << 20];
     let mut off = 0usize;
     let mut lines = 0u64;
@@ -304,7 +359,7 @@ fn build_index(src: &Source, index: &Mutex<LineIndex>, stop: &AtomicBool, repain
     let mut last_flush = std::time::Instant::now();
     while off < len {
         let chunk: &[u8] = match src {
-            Source::Map(_, f) => {
+            Source::File(f, _) => {
                 let want = buf.len().min(len - off);
                 match f.seek_read(&mut buf[..want], off as u64) {
                     Ok(0) | Err(_) => break,
@@ -355,6 +410,18 @@ mod tests {
             std::thread::yield_now();
         }
         v
+    }
+
+    #[test]
+    fn a_file_is_read_as_it_is_now() {
+        let path = std::env::temp_dir().join(format!("pry-view-{}.txt", std::process::id()));
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let v = Viewer::new(Source::open(&path).unwrap(), Mode::Text, || {});
+        // Nothing is locked: the file can be cut short and the view still draws.
+        std::fs::write(&path, "o").unwrap();
+        let rows: Vec<String> = v.text_rows(0, 5).into_iter().map(|r| r.1).collect();
+        assert_eq!(rows.first().map(String::as_str), Some("o"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

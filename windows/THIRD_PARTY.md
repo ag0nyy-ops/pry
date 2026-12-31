@@ -74,7 +74,6 @@ Direct dependencies:
 | Crate | License | Source |
 | --- | --- | --- |
 | eframe / egui | MIT OR Apache-2.0 | https://github.com/emilk/egui |
-| memmap2 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
 | memchr | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | libloading | ISC | https://github.com/nagisa/rust_libloading |
 | windows-sys | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
