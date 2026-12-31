@@ -257,6 +257,43 @@ fn compress_cli(rest: &[std::ffi::OsString]) -> i32 {
     1
 }
 
+enum Joined {
+    /// A running pry took everything: this process is done.
+    HandedOff,
+    /// This process is now the resident pry.
+    Resident(resident::Server),
+    Alone,
+}
+
+/// Gives this launch to a running pry, or claims the resident role. Compress
+/// items the running pry took are removed from `compress`.
+fn join_resident(
+    open: &resident::Request,
+    compress: &mut Vec<PathBuf>,
+    mut send: impl FnMut(&resident::Request, u32) -> bool,
+    claim: impl FnOnce() -> resident::Claim,
+) -> Joined {
+    let compressing = !compress.is_empty();
+    // Each item goes to the resident pry, which gathers items that arrive
+    // together into one compress session.
+    let mut pass = |wait| {
+        if !compressing {
+            return send(open, wait);
+        }
+        compress.retain(|p| !send(&resident::Request { path: Some(p.clone()), bench_since: None, quit: false, compress: true }, wait));
+        compress.is_empty()
+    };
+    if pass(0) {
+        return Joined::HandedOff;
+    }
+    match claim() {
+        resident::Claim::Server(s) => Joined::Resident(s),
+        // Another pry is becoming resident right now: give it what's left.
+        resident::Claim::Busy if pass(3000) => Joined::HandedOff,
+        _ => Joined::Alone,
+    }
+}
+
 fn main() {    let started = std::time::Instant::now();
     let started_ms = win::ms_since_process_start();
 
@@ -341,32 +378,11 @@ fn main() {    let started = std::time::Instant::now();
     }
     // --bench always measures a cold start, and never stays resident.
     if !args.bench && resident::enabled() {
-        // Each item goes to the resident pry, which gathers items that
-        // arrive together into one compress session.
-        if !compress_paths.is_empty() {
-            let all = compress_paths.iter().all(|p| {
-                let req = resident::Request { path: Some(p.clone()), bench_since: None, quit: false, compress: true };
-                matches!(resident::hand_off(&req, 0), resident::HandOff::Done(_))
-            });
-            if all {
-                return;
-            }
-        }
-        let req = request(None);
-        if compress_paths.is_empty() {
-            if let resident::HandOff::Done(_) = resident::hand_off(&req, 0) {
-                return;
-            }
-        }
-        match resident::claim() {
-            resident::Claim::Server(s) => args.resident = Some(s),
-            // Another pry is becoming resident right now: give it the file.
-            resident::Claim::Busy => {
-                if let resident::HandOff::Done(_) = resident::hand_off(&req, 3000) {
-                    return;
-                }
-            }
-            resident::Claim::Unavailable => {}
+        let send = |r: &resident::Request, wait| matches!(resident::hand_off(r, wait), resident::HandOff::Done(_));
+        match join_resident(&request(None), &mut compress_paths, send, resident::claim) {
+            Joined::HandedOff => return,
+            Joined::Resident(s) => args.resident = Some(s),
+            Joined::Alone => {}
         }
     }
     if args.tray && args.resident.is_none() {
@@ -403,5 +419,29 @@ fn main() {    let started = std::time::Instant::now();
         attach_console();
         eprintln!("pry couldn't open a window: {e}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Explorer starts one pry per selected item. Those that lose the race
+    /// must still hand their item over once the winner's pipe is up.
+    #[test]
+    fn compress_items_wait_for_a_starting_resident() {
+        let open = resident::Request { path: None, bench_since: None, quit: false, compress: false };
+        let mut items = vec![PathBuf::from("a"), PathBuf::from("b")];
+        let mut taken = Vec::new();
+        let send = |r: &resident::Request, wait: u32| {
+            // The pipe isn't there yet for a launch that doesn't wait.
+            if wait > 0 {
+                taken.push((r.compress, r.path.clone()));
+            }
+            wait > 0
+        };
+        let joined = join_resident(&open, &mut items, send, || resident::Claim::Busy);
+        assert!(matches!(joined, Joined::HandedOff));
+        assert_eq!(taken, [(true, Some(PathBuf::from("a"))), (true, Some(PathBuf::from("b")))]);
     }
 }
