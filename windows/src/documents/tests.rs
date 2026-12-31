@@ -194,3 +194,32 @@ fn paths_resolve() {
     assert_eq!(resolve("word", "/abs/x.png"), "abs/x.png");
     assert_eq!(res_url("OEBPS/ch 2.xhtml"), "/OEBPS/ch%202.xhtml");
 }
+
+fn ole_of(path: &Path, streams: &[(&str, &[u8])]) {
+    let mut c = cfb::create(path).unwrap();
+    for (name, data) in streams {
+        c.create_stream(name).unwrap().write_all(data).unwrap();
+    }
+}
+
+#[test]
+fn crafted_legacy_office_files_neither_hang_nor_crash() {
+    let d = dir("crafted");
+    // A piece table of length 0.
+    let mut word = vec![0u8; 0x1AA];
+    word[0x1A6] = 5;
+    let doc = d.join("a.doc");
+    ole_of(&doc, &[("WordDocument", &word), ("0Table", &[2, 0, 0, 0, 0])]);
+    assert_eq!(word97_text(&doc).unwrap(), "");
+    // Containers nested 200,000 deep.
+    let n = 200_000u32;
+    let mut nest = Vec::new();
+    for i in 0..n {
+        nest.extend_from_slice(&[0x0F, 0, 0, 0]);
+        nest.extend_from_slice(&((n - 1 - i) * 8).to_le_bytes());
+    }
+    let ppt = d.join("a.ppt");
+    ole_of(&ppt, &[("PowerPoint Document", &nest)]);
+    assert!(ppt97_html(&ppt).is_err());
+    std::fs::remove_dir_all(&d).unwrap();
+}

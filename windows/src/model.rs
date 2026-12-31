@@ -175,7 +175,17 @@ fn gltf_mesh(path: &Path, b: &mut Builder) -> Result<(), String> {
         }
         r
     }
-    fn walk(node: gltf::Node, parent: [[f32; 4]; 4], buffers: &[gltf::buffer::Data], b: &mut Builder) {
+    let ident = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or("the file has no scene")?;
+    // A list instead of recursion, and each node once: a crafted file can nest
+    // deeply enough to overflow the stack, or make a node its own child.
+    let mut stack: Vec<(gltf::Node, [[f32; 4]; 4])> = scene.nodes().map(|n| (n, ident)).collect();
+    stack.reverse();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((node, parent)) = stack.pop() {
+        if !seen.insert(node.index()) {
+            continue;
+        }
         let m = mul(&parent, &node.transform().matrix());
         if let Some(mesh) = node.mesh() {
             for prim in mesh.primitives() {
@@ -209,14 +219,7 @@ fn gltf_mesh(path: &Path, b: &mut Builder) -> Result<(), String> {
                 }
             }
         }
-        for child in node.children() {
-            walk(child, m, buffers, b);
-        }
-    }
-    let ident = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or("the file has no scene")?;
-    for node in scene.nodes() {
-        walk(node, ident, &buffers, b);
+        stack.extend(node.children().map(|c| (c, m)));
     }
     Ok(())
 }
@@ -261,7 +264,9 @@ fn ply(data: &[u8], b: &mut Builder) -> Result<(), String> {
             let mut words = std::str::from_utf8(body).map_err(|_| "bad PLY body")?.split_ascii_whitespace();
             let mut next = || words.next().and_then(|w| w.parse::<f64>().ok()).ok_or("PLY body ends early");
             for (name, n, props) in &elements {
-                for _ in 0..*n {
+                // Nothing to read, however many the header claims.
+                let n = if props.is_empty() { 0 } else { *n };
+                for _ in 0..n {
                     let mut p = [0.0f32; 3];
                     let mut face = Vec::new();
                     for (pname, _, list) in props {
@@ -314,7 +319,8 @@ fn ply(data: &[u8], b: &mut Builder) -> Result<(), String> {
                 })
             };
             for (name, n, props) in &elements {
-                for _ in 0..*n {
+                let n = if props.is_empty() { 0 } else { *n };
+                for _ in 0..n {
                     let mut p = [0.0f32; 3];
                     let mut face = Vec::new();
                     for (pname, t, list) in props {
@@ -362,7 +368,7 @@ fn off(text: &str, b: &mut Builder) -> Result<(), String> {
     }
     for _ in 0..nf {
         let k = num()? as usize;
-        let mut pts = Vec::with_capacity(k);
+        let mut pts = Vec::with_capacity(k.min(64));
         for _ in 0..k {
             if let Some(p) = verts.get(num()? as usize) {
                 pts.push(*p);
@@ -775,6 +781,21 @@ mod tests {
         w.finish().unwrap();
         assert_eq!(load(&p, Kind::ThreeMf).unwrap().triangles, 1);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn crafted_models_end_in_an_error() {
+        // A million million vertices with nothing in them.
+        let ply_head = b"ply\nformat ascii 1.0\nelement vertex 1000000000000\nend_header\n";
+        let mut b = Builder::new();
+        ply(ply_head, &mut b).unwrap();
+        assert!(off("OFF 0 1 0 1e300", &mut b).is_err());
+        assert_eq!(count(b), 0);
+        // A node that is its own child.
+        let p = std::env::temp_dir().join(format!("pry-cycle-{}.gltf", std::process::id()));
+        std::fs::write(&p, r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[0]}]}"#).unwrap();
+        assert!(load(&p, Kind::Gltf).is_err());
+        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]
