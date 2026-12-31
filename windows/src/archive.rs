@@ -621,6 +621,11 @@ pub fn extract_preview(path: &Path, format: Format, name: &str, password: Option
 
 static PREVIEW_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether `path` is one of the temporary copies `extract_preview` makes.
+pub fn is_preview(path: &Path) -> bool {
+    path.starts_with(std::env::temp_dir().join("pry-preview"))
+}
+
 /// Removes this process's preview files (on exit).
 pub fn clean_previews() {
     let base = std::env::temp_dir().join("pry-preview");

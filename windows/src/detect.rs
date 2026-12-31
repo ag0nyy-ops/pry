@@ -262,6 +262,10 @@ fn is_mpeg_ts(h: &[u8], first: usize, stride: usize) -> bool {
 /// A bare MPEG audio frame header, checked strictly so random binaries
 /// that start with 0xFF don't get sent to mpv.
 fn is_mpeg_audio_frame(h: &[u8]) -> bool {
+    // UTF-16 text (a .reg export) starts FF FE, which also reads as a frame.
+    if h.len() >= 4 && h[0] == 0xFF && h[1] == 0xFE && h[3] == 0 {
+        return false;
+    }
     fn header_len(h: &[u8]) -> Option<usize> {
         if h.len() < 4 || h[0] != 0xFF || (h[1] & 0xE0) != 0xE0 {
             return None;
@@ -505,6 +509,7 @@ mod tests {
     fn source_and_old_text_are_text() {
         assert_eq!(kind(b"BM notes for Monday\r\n", "txt"), Kind::Text);
         assert_eq!(kind(b"ID3 tags, explained\n", "md"), Kind::Text);
+        assert_eq!(kind(b"\xFF\xFEW\x00i\x00n\x00", "reg"), Kind::Text);
         assert_eq!(kind(b"MZ_PATH=/x\n", "env"), Kind::Text);
         // Windows-1252, not UTF-8.
         assert_eq!(kind(b"caf\xE9 cr\xE8me\r\n", ""), Kind::Text);
