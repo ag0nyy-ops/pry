@@ -184,7 +184,13 @@ pub struct Frames {
 /// `None` when the file isn't animated (or isn't gif/png/webp), so the still
 /// decoder handles it.
 pub fn decode_animation(path: &Path) -> Option<Result<Frames, String>> {
-    use image::AnimationDecoder;
+    use image::{AnimationDecoder, ImageDecoder};
+    // Checked against the header, before the canvas is allocated.
+    let limits = || {
+        let mut l = image::Limits::default();
+        (l.max_image_width, l.max_image_height) = (Some(MAX_SIDE), Some(MAX_SIDE));
+        l
+    };
     let head = {
         let mut f = std::fs::File::open(path).ok()?;
         let mut h = [0u8; 16];
@@ -193,15 +199,18 @@ pub fn decode_animation(path: &Path) -> Option<Result<Frames, String>> {
     };
     let reader = || std::io::BufReader::new(std::fs::File::open(path).ok().unwrap());
     let frames: Box<dyn Iterator<Item = image::ImageResult<image::Frame>>> = if head.starts_with(b"GIF8") {
-        Box::new(image::codecs::gif::GifDecoder::new(reader()).ok()?.into_frames().into_iter())
+        let mut d = image::codecs::gif::GifDecoder::new(reader()).ok()?;
+        d.set_limits(limits()).ok()?;
+        Box::new(d.into_frames().into_iter())
     } else if head.starts_with(b"\x89PNG") {
-        let d = image::codecs::png::PngDecoder::new(reader()).ok()?;
+        let d = image::codecs::png::PngDecoder::with_limits(reader(), limits()).ok()?;
         if !d.is_apng().ok()? {
             return None;
         }
         Box::new(d.apng().ok()?.into_frames().into_iter())
     } else if head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
-        let d = image::codecs::webp::WebPDecoder::new(reader()).ok()?;
+        let mut d = image::codecs::webp::WebPDecoder::new(reader()).ok()?;
+        d.set_limits(limits()).ok()?;
         if !d.has_animation() {
             return None;
         }
@@ -686,5 +695,21 @@ mod tests {
         image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255])).save(&png).unwrap();
         assert!(decode_animation(&png).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tiny file can claim a huge canvas; allocating it would abort pry.
+    #[test]
+    fn huge_animation_canvas_is_left_to_the_still_decoder() {
+        let path = std::env::temp_dir().join(format!("pry-huge-{}.gif", std::process::id()));
+        // A 65535 x 65535 screen holding two 1 x 1 frames.
+        let mut gif = b"GIF89a\xff\xff\xff\xff\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        for _ in 0..2 {
+            gif.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0");
+        }
+        gif.push(0x3b);
+        std::fs::write(&path, gif).unwrap();
+        let got = decode_animation(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(got.is_none());
     }
 }
