@@ -177,7 +177,9 @@ impl Player {
         opt("ytdl", "no");
         opt("load-scripts", "no");
         opt("sub-auto", "fuzzy");
-        // Only local files: never fetch anything over the network.
+        // Only local files: never follow a playlist or other reference found
+        // inside a file, which could point anywhere on the network.
+        opt("access-references", "no");
         opt("network-timeout", "1");
         // Dev and CI hook: extra mpv options, "key=value;key=value".
         if let Ok(extra) = std::env::var("PRY_MPV_OPTS") {

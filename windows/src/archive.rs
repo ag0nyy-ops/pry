@@ -481,20 +481,30 @@ pub fn extract_into(
             if let Some(o) = only {
                 cmd.arg("--").arg(literal_pattern(o));
             }
-            let child = cmd
+            let mut child = cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| Error::Other(format!("couldn't run Windows' tar.exe: {e}")))?;
+            let mut pipe = child.stderr.take();
+            let errors = std::thread::spawn(move || {
+                let (mut kept, mut buf) = (Vec::new(), [0; 4096]);
+                while let Some(n) = pipe.as_mut().and_then(|p| p.read(&mut buf).ok()).filter(|&n| n > 0) {
+                    kept.extend_from_slice(&buf[..n]);
+                    // The reason is in the last lines.
+                    kept.drain(..kept.len().saturating_sub(16 << 10));
+                }
+                kept
+            });
             *child_slot.lock().unwrap() = Some(child);
             let out = loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 let mut slot = child_slot.lock().unwrap();
                 let Some(c) = slot.as_mut() else { return Err(Error::Other("cancelled".into())) };
                 if let Ok(Some(_)) = c.try_wait() {
-                    break slot.take().unwrap().wait_with_output().map_err(other)?;
+                    break slot.take().unwrap().wait().map_err(other)?;
                 }
                 drop(slot);
                 (on_change)();
@@ -502,8 +512,9 @@ pub fn extract_into(
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Other("cancelled".into()));
             }
-            if !out.status.success() {
-                return Err(classify_tar_error(&String::from_utf8_lossy(&out.stderr)));
+            let errors = errors.join().unwrap_or_default();
+            if !out.success() {
+                return Err(classify_tar_error(&String::from_utf8_lossy(&errors)));
             }
             remove_links(dest, &list(path, format).unwrap_or_default());
             report.files = count_files(dest);
@@ -585,7 +596,8 @@ pub fn extract_all(
 ) -> Result<(PathBuf, Report), Error> {
     let parent = path.parent().ok_or_else(|| Error::Other("the archive has no folder".into()))?;
     let name = folder_name(path);
-    let tmp = parent.join(format!(".{name}.pry-{}.part", std::process::id()));
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tmp = parent.join(format!(".{name}.pry-{}-{}.part", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(other)?;
     match extract_into(path, format, &tmp, password, None, total, state, cancel, child, on_change) {
@@ -905,6 +917,25 @@ fn pump(p: &mut Progress, path: &Path, w: &mut dyn Write) -> Result<(), Error> {
 }
 
 /// A reader that counts progress, for writers that pull (7z, zstd).
+/// Exactly `left` bytes of a file: a tar entry's size is written before its
+/// data, so a file that changes meanwhile would misalign every later entry.
+struct Exactly<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Exactly<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let want = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 && want > 0 {
+            return Err(std::io::Error::other("a file got shorter while it was being compressed"));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
 struct Counting<'a, 'b> {
     inner: File,
     p: &'a mut Progress<'b>,
@@ -981,8 +1012,13 @@ fn write_archive(tmp: &Path, out: Out, items: &[(PathBuf, String, bool)], passwo
                 w.flush().map_err(other)?;
             }
             let mut file = file;
-            ruzstd::encoding::compress(BufReader::new(File::open(&plain).map_err(other)?), &mut file, ruzstd::encoding::CompressionLevel::Fastest);
+            let tar = BufReader::new(File::open(&plain).map_err(other)?);
+            // It panics if a read or write fails, such as on a full disk.
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ruzstd::encoding::compress(tar, &mut file, ruzstd::encoding::CompressionLevel::Fastest)
+            }));
             let _ = std::fs::remove_file(&plain);
+            done.map_err(|_| Error::Other("couldn't write the compressed file (is the disk full?)".into()))?;
             file.flush().map_err(other)
         }
     }
@@ -1000,7 +1036,7 @@ fn tar_into<W: Write>(w: W, items: &[(PathBuf, String, bool)], p: &mut Progress)
             h.set_metadata(&md);
             h.set_size(md.len());
             let r = Counting { inner: File::open(path).map_err(other)?, p };
-            b.append_data(&mut h, name, r).map_err(other)?;
+            b.append_data(&mut h, name, Exactly { inner: r, left: md.len() }).map_err(other)?;
         }
     }
     b.into_inner().map_err(other)
@@ -1029,6 +1065,16 @@ mod tests {
         assert_eq!((l.name.as_str(), l.link), ("testlink", true));
         assert!(parse_tar_line("drwxr-xr-x  0 0      0           0 Jun 26  2011 testdir").unwrap().dir);
         assert!(parse_tar_line("garbage").is_none());
+    }
+
+    #[test]
+    fn a_file_that_shrinks_fails_the_tar() {
+        let mut out = Vec::new();
+        assert!(Exactly { inner: &b"abc"[..], left: 5 }.read_to_end(&mut out).is_err());
+        // One that grew is cut at the size the entry was given.
+        out.clear();
+        Exactly { inner: &b"abcdef"[..], left: 3 }.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"abc");
     }
 
     #[test]

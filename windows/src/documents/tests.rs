@@ -223,3 +223,40 @@ fn crafted_legacy_office_files_neither_hang_nor_crash() {
     assert!(ppt97_html(&ppt).is_err());
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn old_powerpoint_titles_come_from_the_slide_list() {
+    fn record(ver_inst: u16, kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.extend_from_slice(&ver_inst.to_le_bytes());
+        r.extend_from_slice(&kind.to_le_bytes());
+        r.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        r.extend_from_slice(body);
+        r
+    }
+    let list = [record(0, 0x03F3, &[0; 4]), record(0, 0x0FA8, b"First title"), record(0, 0x03F3, &[0; 4]), record(0, 0x0FA8, b"Second title")].concat();
+    let slide = record(0x0F, 0x03EE, &record(0, 0x0FA8, b"a text box"));
+    let stream = [record(0x0F, 0x0FF0, &list), record(0x0F, 0x03EE, &[]), slide].concat();
+    let d = dir("ppt-list");
+    let p = d.join("talk.ppt");
+    ole_of(&p, &[("PowerPoint Document", &stream)]);
+    let html = ppt97_html(&p).unwrap();
+    let at = |t: &str| html.find(t).unwrap();
+    assert!(at("First title") < at("Slide 2") && at("Slide 2") < at("Second title") && at("Second title") < at("a text box"), "{html}");
+}
+
+#[test]
+fn rtf_from_textedit_keeps_its_paragraphs() {
+    let html = rtf_to_html(b"{\\rtf1 one\\\ntwo}");
+    assert!(html.contains("one</p><p>two"), "{html}");
+}
+
+#[test]
+fn spreadsheet_dates_read_as_dates() {
+    use calamine::{Data, ExcelDateTime, ExcelDateTimeType};
+    let date = |v, kind| cell_text(&Data::DateTime(ExcelDateTime::new(v, kind, false)));
+    assert_eq!(date(45291.0, ExcelDateTimeType::DateTime), "2023-12-31");
+    assert_eq!(date(45291.5, ExcelDateTimeType::DateTime), "2023-12-31 12:00");
+    assert_eq!(date(0.25, ExcelDateTimeType::DateTime), "06:00");
+    assert_eq!(date(1.5, ExcelDateTimeType::TimeDelta), "36:00:00");
+}

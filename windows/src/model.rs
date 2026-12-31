@@ -132,7 +132,17 @@ pub fn load(path: &Path, kind: Kind) -> Result<Mesh, String> {
     match kind {
         Kind::Gltf => gltf_mesh(path, &mut b)?,
         Kind::Obj => {
-            let (models, materials) = tobj::load_obj(path, &tobj::LoadOptions { triangulate: true, single_index: false, ..Default::default() }).map_err(|e| e.to_string())?;
+            let mut obj = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
+            let options = tobj::LoadOptions { triangulate: true, single_index: false, ..Default::default() };
+            let (models, materials) = tobj::load_obj_buf(&mut obj, &options, |mtl| {
+                let file = mtl
+                    .to_str()
+                    .and_then(|name| crate::safepath::beside(path, name))
+                    .and_then(|p| std::fs::File::open(p).ok())
+                    .ok_or(tobj::LoadError::OpenFileFailed)?;
+                tobj::load_mtl_buf(&mut std::io::BufReader::new(file))
+            })
+            .map_err(|e| e.to_string())?;
             let mats = materials.unwrap_or_default();
             for m in models {
                 let mesh = &m.mesh;
@@ -165,7 +175,17 @@ pub fn load(path: &Path, kind: Kind) -> Result<Mesh, String> {
 }
 
 fn gltf_mesh(path: &Path, b: &mut Builder) -> Result<(), String> {
-    let (doc, buffers, _images) = gltf::import(path).map_err(|e| e.to_string())?;
+    let gltf::Gltf { document: doc, blob } = gltf::Gltf::open(path).map_err(|e| e.to_string())?;
+    for buffer in doc.buffers() {
+        if let gltf::buffer::Source::Uri(uri) = buffer.source() {
+            let local = uri.starts_with("data:") || (!uri.contains(':') && crate::safepath::beside(path, &crate::html::percent_decode(uri)).is_some());
+            if !local {
+                return Err("the model points at a file outside its folder".into());
+            }
+        }
+    }
+    // Buffers only: pry draws no textures.
+    let buffers = gltf::import_buffers(&doc, Some(path.parent().unwrap_or(Path::new(""))), blob).map_err(|e| e.to_string())?;
     fn mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
         let mut r = [[0.0; 4]; 4];
         for (c, col) in r.iter_mut().enumerate() {
@@ -383,14 +403,13 @@ fn off(text: &str, b: &mut Builder) -> Result<(), String> {
 /// ignored (objects are usually placed already).
 fn three_mf(path: &Path, b: &mut Builder) -> Result<(), String> {
     use quick_xml::events::Event;
-    use std::io::Read;
     let mut z = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let name = (0..z.len())
         .filter_map(|i| z.by_index_raw(i).ok().and_then(|f| f.name().ok().map(|n| n.into_owned())))
         .find(|n| n.to_ascii_lowercase().ends_with(".model"))
         .ok_or("no .model part")?;
-    let mut xml = String::new();
-    z.by_name(&name).map_err(|e| e.to_string())?.read_to_string(&mut xml).map_err(|e| e.to_string())?;
+    let part = z.by_name(&name).map_err(|e| e.to_string())?;
+    let xml = String::from_utf8(crate::safepath::read_capped(part).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let mut r = quick_xml::Reader::from_str(&xml);
     let mut verts: Vec<[f32; 3]> = Vec::new();
     let attr = |e: &quick_xml::events::BytesStart, k: &str| -> Option<String> {
@@ -698,6 +717,18 @@ mod tests {
 
     fn count(b: Builder) -> usize {
         b.finish().map(|m| m.triangles).unwrap_or(0)
+    }
+
+    #[test]
+    fn a_gltf_buffer_outside_its_folder_is_refused() {
+        let path = std::env::temp_dir().join(format!("pry-model-{}.gltf", std::process::id()));
+        for uri in ["//evil.example/share/x.bin", "file:///C:/Windows/win.ini", "%2F%2Fevil.example%2Fx.bin", "../secret.bin"] {
+            let doc = format!(r#"{{"asset":{{"version":"2.0"}},"scenes":[{{}}],"buffers":[{{"uri":"{uri}","byteLength":4}}]}}"#);
+            std::fs::write(&path, doc).unwrap();
+            let err = load(&path, Kind::Gltf).err().unwrap();
+            assert!(err.contains("outside its folder"), "{uri}: {err}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

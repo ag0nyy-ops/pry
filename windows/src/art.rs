@@ -70,8 +70,21 @@ fn png_bytes(b: &[u8]) -> Result<Decoded, String> {
     still(img.into_raw(), w, h)
 }
 
+/// A tiny file can claim a canvas that would take all memory.
+fn fits_in_memory(width: u32, height: u32, frames: u32) -> Result<(), String> {
+    let bytes = width as u64 * height as u64 * 4 * frames.max(1) as u64;
+    if bytes > crate::picture::MAX_ANIM_BYTES {
+        return Err(format!("{width} x {height} with {frames} frame(s) is more than pry can hold in memory"));
+    }
+    Ok(())
+}
+
 fn psd(path: &Path) -> Result<Art, String> {
     let bytes = read_capped(path)?;
+    if let Some(b) = bytes.get(14..22) {
+        let n = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        fits_in_memory(n(4), n(0), 1)?;
+    }
     if bytes.get(4..6) == Some(&[0, 2]) {
         return Err("psb (Photoshop's large document format) isn't supported yet".into());
     }
@@ -115,6 +128,10 @@ fn embedded_png(path: &Path) -> Result<Art, String> {
 }
 
 fn aseprite(path: &Path) -> Result<Art, String> {
+    let mut header = [0; 12];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).map_err(|e| e.to_string())?;
+    let at = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]) as u32;
+    fits_in_memory(at(8), at(10), at(6))?;
     let a = asefile::AsepriteFile::read_file(path).map_err(|e| e.to_string())?;
     let (w, h) = (a.width() as u32, a.height() as u32);
     let n = a.num_frames();
@@ -322,6 +339,20 @@ fn cineon(path: &Path) -> Result<Art, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_claimed_canvas_is_refused_before_decoding() {
+        let mut header = vec![0u8; 160];
+        header[4..6].copy_from_slice(&0xA5E0u16.to_le_bytes());
+        header[6..8].copy_from_slice(&1u16.to_le_bytes());
+        header[8..10].copy_from_slice(&60000u16.to_le_bytes());
+        header[10..12].copy_from_slice(&60000u16.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("pry-art-{}.aseprite", std::process::id()));
+        std::fs::write(&path, &header).unwrap();
+        let err = aseprite(&path).err().unwrap();
+        assert!(err.contains("more than pry can hold"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn sgi_verbatim_and_rle() {

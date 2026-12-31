@@ -515,7 +515,7 @@ impl App {
     /// Extracts the open archive next to itself, with progress in the
     /// convert row.
     fn start_extract(&mut self, ctx: &egui::Context) {
-        if self.refuse_in_preview() {
+        if self.job_running() || self.refuse_in_preview() {
             return;
         }
         let (Some(path), Content::Archive(v)) = (self.path.clone(), &self.content) else { return };
@@ -705,6 +705,8 @@ impl App {
         std::thread::Builder::new()
             .name("open".into())
             .spawn(move || {
+                let (panicked, failed, repaint) = (tx.clone(), path.clone(), ctx.clone());
+                let opening = std::panic::AssertUnwindSafe(move || {
                 let mut head = Vec::with_capacity(detect::HEAD_LEN);
                 let read = std::fs::File::open(&path).and_then(|f| f.take(detect::HEAD_LEN as u64).read_to_end(&mut head));
                 if let Err(e) = read {
@@ -801,7 +803,7 @@ impl App {
                         }
                     }
                     // Text up to 50 MB opens in the editor (read-only until Ctrl+Shift+E);
-                    // bigger files stay in the memory-mapped view, without shading.
+                    // bigger files stay in the read-only view, without shading.
                     Kind::Text if std::fs::metadata(&path).is_ok_and(|m| m.len() <= editor::MAX_EDIT_BYTES) => match editor::Editor::open(&path) {
                         Ok(e) => {
                             let _ = tx.send(Msg::Editor { id, editor: Box::new(e) });
@@ -861,6 +863,12 @@ impl App {
                     }
                 }
                 ctx.request_repaint();
+                });
+                if std::panic::catch_unwind(opening).is_err() {
+                    let banner = Some("couldn't read this file as its type, shown as hex".into());
+                    let _ = panicked.send(Msg::View { id, src: Source::open(&failed), mode: Mode::Hex, banner });
+                    repaint.request_repaint();
+                }
             })
             .ok();
     }
@@ -940,7 +948,7 @@ impl App {
                 }
                 Msg::Html(id, e) if id == self.open_id => self.page_event(ctx, e),
                 Msg::Remote { req, reply, received, shown } => {
-                    self.hide_stage = 0;
+                    self.unhide();
                     if req.compress {
                         let Some(p) = req.path else { continue };
                         if !self.confirm_leave() {
@@ -1028,7 +1036,7 @@ impl App {
                     self.return_to = Some(archive);
                 }
                 Msg::Tray(cmd) => match cmd {
-                    resident::TrayCmd::Open => self.hide_stage = 0,
+                    resident::TrayCmd::Open => self.unhide(),
                     resident::TrayCmd::ToggleResident => self.set_resident(ctx, !resident::enabled()),
                     resident::TrayCmd::ToggleAutostart => {
                         let _ = resident::set_autostart(!resident::autostart());
@@ -1227,6 +1235,13 @@ impl App {
                 self.timeline.set_end(at);
             }
         }
+    }
+
+    /// Calls off a pending hide, including the see-through first frame of
+    /// `--tray`.
+    fn unhide(&mut self) {
+        self.hide_stage = 0;
+        win::set_transparent(self.hwnd, false);
     }
 
     fn job_running(&self) -> bool {

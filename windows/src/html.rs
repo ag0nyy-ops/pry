@@ -310,10 +310,8 @@ impl Site {
                 let Some(zip) = zip else { return Reply::not_found() };
                 let read = || -> Option<Vec<u8>> {
                     let mut z = zip::ZipArchive::new(std::fs::File::open(zip).ok()?).ok()?;
-                    let mut f = z.by_name(&name).ok()?;
-                    let mut v = Vec::new();
-                    std::io::Read::read_to_end(&mut f, &mut v).ok()?;
-                    Some(v)
+                    let f = z.by_name(&name).ok()?;
+                    crate::safepath::read_capped(f).ok()
                 };
                 match read() {
                     Some(v) => Reply::ok(content_type(&name), v),
