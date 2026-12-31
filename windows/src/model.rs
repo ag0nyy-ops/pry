@@ -723,7 +723,7 @@ mod tests {
     fn a_gltf_buffer_outside_its_folder_is_refused() {
         let path = std::env::temp_dir().join(format!("pry-model-{}.gltf", std::process::id()));
         for uri in ["//evil.example/share/x.bin", "file:///C:/Windows/win.ini", "%2F%2Fevil.example%2Fx.bin", "../secret.bin"] {
-            let doc = format!(r#"{{"asset":{{"version":"2.0"}},"scenes":[{{}}],"buffers":[{{"uri":"{uri}","byteLength":4}}]}}"#);
+            let doc = format!(r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"nodes":[{{}}],"buffers":[{{"uri":"{uri}","byteLength":4}}]}}"#);
             std::fs::write(&path, doc).unwrap();
             let err = load(&path, Kind::Gltf).err().unwrap();
             assert!(err.contains("outside its folder"), "{uri}: {err}");
