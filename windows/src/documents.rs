@@ -746,7 +746,7 @@ pub fn word97_text(path: &Path) -> Result<String, String> {
     }
     let lcb = u32_at(clx, i + 1).ok_or("bad piece table")? as usize;
     let plc = clx.get(i + 5..i + 5 + lcb).ok_or("bad piece table")?;
-    let n = (lcb - 4) / 12;
+    let n = lcb.saturating_sub(4) / 12;
     let mut text = String::new();
     for k in 0..n {
         let (cp0, cp1) = (u32_at(plc, k * 4).unwrap_or(0), u32_at(plc, k * 4 + 4).unwrap_or(0));
@@ -782,7 +782,11 @@ pub fn ppt97_html(path: &Path) -> Result<String, String> {
     let s = ole_stream(path, "PowerPoint Document")?;
     let mut slides: Vec<Vec<String>> = Vec::new();
     // Walk records; containers (version 0xF) are entered, not skipped.
-    fn walk(b: &[u8], slides: &mut Vec<Vec<String>>, in_master: bool) {
+    fn walk(b: &[u8], slides: &mut Vec<Vec<String>>, depth: u32) {
+        // Real files nest a few levels; a crafted one would overflow the stack.
+        if depth > 64 {
+            return;
+        }
         let mut i = 0;
         while i + 8 <= b.len() {
             let ver_inst = u16::from_le_bytes([b[i], b[i + 1]]);
@@ -792,27 +796,27 @@ pub fn ppt97_html(path: &Path) -> Result<String, String> {
             match kind {
                 0x03EE => {
                     slides.push(Vec::new());
-                    walk(body, slides, false);
+                    walk(body, slides, depth + 1);
                 }
                 0x03F8 | 0x0FF0 | 0x03F0 => {} // masters, list of slide text, notes: skip
-                0x0FA0 if !in_master => {
+                0x0FA0 => {
                     let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                     if let Some(sl) = slides.last_mut() {
                         sl.push(String::from_utf16_lossy(&units));
                     }
                 }
-                0x0FA8 if !in_master => {
+                0x0FA8 => {
                     if let Some(sl) = slides.last_mut() {
                         sl.push(body.iter().map(|&c| cp1252(c)).collect());
                     }
                 }
-                _ if ver_inst & 0x000F == 0x000F => walk(body, slides, in_master),
+                _ if ver_inst & 0x000F == 0x000F => walk(body, slides, depth + 1),
                 _ => {}
             }
             i += 8 + len;
         }
     }
-    walk(&s, &mut slides, false);
+    walk(&s, &mut slides, 0);
     let slides: Vec<_> = slides.into_iter().filter(|s| !s.is_empty()).collect();
     if slides.is_empty() {
         return Err("no slide text found".into());
