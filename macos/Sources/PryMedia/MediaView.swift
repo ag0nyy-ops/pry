@@ -136,6 +136,9 @@ import PryShared
     /// or ends without ever showing time or video, did not play.
     private func reachedEnd() {
         atEnd = true
+        // A raw video stream (.m2v) has no clock, so only the decoder says it played.
+        let decoded = (player.media?.numberOfDecodedVideoBlocks ?? 0) > 0
+        if decoded { advanced = true }
         let length = Double(player.media?.length.intValue ?? 0) / 1000
         let ran = playingSince.map { Date().timeIntervalSince($0) } ?? 0
         if !userSeeked && ((length > 0 && ran < length * 0.5) || (length <= 0 && !advanced)) {
@@ -144,7 +147,7 @@ import PryShared
         }
         // A clip under a second can end before a time report has decided what it is.
         if !decided {
-            decide(video: player.hasVideoOut)
+            decide(video: player.hasVideoOut || decoded)
             startPeaks()
             benchDoneIfReady()
         }
