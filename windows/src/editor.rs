@@ -868,6 +868,11 @@ impl Editor {
     /// Shades for the visible byte range: (start, end, shade), later ones
     /// drawn over earlier ones.
     fn spans(&self, range: Range<usize>) -> Vec<(usize, usize, Shade)> {
+        // An empty first line asks for 0..0, and tree-sitter reads an end of 0
+        // as the end of the file: every frame would shade the whole file.
+        if range.is_empty() {
+            return Vec::new();
+        }
         if let Some(p) = self.plain {
             let mut out = Vec::new();
             let mut l = self.rope.byte_to_line(range.start);
@@ -1241,6 +1246,15 @@ mod tests {
             assert_eq!(e.word_bound(len + 1, -1), e.word_bound(len, -1));
             assert_eq!(e.word_bound(len + 1, 1), len);
         }
+    }
+
+    #[test]
+    fn a_blank_first_line_does_not_shade_the_whole_file() {
+        let mut e = ed("\nx = 1\ny = \"two\"\n", Some(Lang::Python));
+        wait_parse(&mut e);
+        // The first line's own range is 0..0, which tree-sitter reads as "to the end".
+        assert!(e.spans(0..0).is_empty());
+        assert!(!e.spans(1..e.rope.len_bytes()).is_empty());
     }
 
     #[test]
