@@ -148,10 +148,8 @@ fn paragraphs(text: &str) -> String {
 }
 
 fn read_entry(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
-    let mut f = z.by_name(name).ok()?;
-    let mut s = String::new();
-    f.read_to_string(&mut s).ok()?;
-    Some(s)
+    let f = z.by_name(name).ok()?;
+    String::from_utf8(crate::safepath::read_capped(f).ok()?).ok()
 }
 
 fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
@@ -226,14 +224,15 @@ fn docx(path: &Path) -> Result<String, String> {
     let mut out = String::new();
     let mut para = String::new();
     let (mut tag, mut bold, mut italic, mut under, mut in_text, mut list) = ("p", false, false, false, false, false);
+    // A text box holds paragraphs inside a paragraph.
+    let mut outer: Vec<(String, &str, bool)> = Vec::new();
     loop {
         match r.read_event() {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "p" => {
+                outer.push((std::mem::take(&mut para), tag, list));
+                (tag, list) = ("p", false);
+            }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "p" => {
-                    para.clear();
-                    tag = "p";
-                    list = false;
-                }
                 "pStyle" => {
                     let v = attr(&e, "val").unwrap_or_default().to_ascii_lowercase();
                     tag = match v.as_str() {
@@ -287,7 +286,7 @@ fn docx(path: &Path) -> Result<String, String> {
                     } else {
                         out.push_str(&format!("<{tag}>{para}</{tag}>"));
                     }
-                    para.clear();
+                    (para, tag, list) = outer.pop().unwrap_or((String::new(), "p", false));
                 }
                 "tc" => out.push_str("</td>"),
                 "tr" => out.push_str("</tr>"),
@@ -356,6 +355,14 @@ fn pptx(path: &Path) -> Result<String, String> {
     Ok(out)
 }
 
+fn odf_image(e: &quick_xml::events::BytesStart, out: &mut String) {
+    if let Some(h) = attr(e, "href") {
+        if !h.contains(':') {
+            out.push_str(&format!("<img src=\"{}\" alt=\"\">", res_url(h.trim_start_matches("./"))));
+        }
+    }
+}
+
 /// OpenDocument text or presentation (content.xml).
 fn odf(path: &Path, slides: bool) -> Result<String, String> {
     use quick_xml::events::Event;
@@ -370,6 +377,9 @@ fn odf(path: &Path, slides: bool) -> Result<String, String> {
         match r.read_event() {
             Ok(Event::Start(e)) => {
                 let name = e.name().as_ref().to_string();
+                if name == "draw:image" {
+                    odf_image(&e, &mut out);
+                }
                 let open = match name.as_str() {
                     "text:h" => {
                         let lvl = attr(&e, "outline-level").and_then(|l| l.parse::<u8>().ok()).unwrap_or(1).clamp(1, 4);
@@ -405,13 +415,7 @@ fn odf(path: &Path, slides: bool) -> Result<String, String> {
                     let n = attr(&e, "c").and_then(|c| c.parse::<usize>().ok()).unwrap_or(1).min(64);
                     out.push_str(&" ".repeat(n));
                 }
-                "draw:image" => {
-                    if let Some(h) = attr(&e, "href") {
-                        if !h.contains(':') {
-                            out.push_str(&format!("<img src=\"{}\" alt=\"\">", res_url(h.trim_start_matches("./"))));
-                        }
-                    }
-                }
+                "draw:image" => odf_image(&e, &mut out),
                 _ => {}
             },
             Ok(Event::Text(t)) if text_depth > 0 => out.push_str(&esc(&t.as_ref().to_string())),
@@ -434,26 +438,34 @@ fn odf(path: &Path, slides: bool) -> Result<String, String> {
     Ok(out)
 }
 
+const MAX_ROWS: usize = 5000;
+const MAX_COLS: usize = 200;
+
 /// xlsx, xls and ods through calamine: each sheet as a table.
 fn sheets(path: &Path) -> Result<String, String> {
-    use calamine::Reader;
-    const MAX_ROWS: usize = 5000;
-    const MAX_COLS: usize = 200;
+    use calamine::{Reader, Sheets};
     let mut wb = calamine::open_workbook_auto(path).map_err(|e| e.to_string())?;
     let mut out = String::new();
     for name in wb.sheet_names() {
-        let Ok(range) = wb.worksheet_range(&name) else { continue };
+        let sheet = match &mut wb {
+            Sheets::Xlsx(x) => xlsx_grid(x, &name),
+            other => other.worksheet_range(&name).ok().map(|range| {
+                let (rows, cols) = range.get_size();
+                let grid = range.rows().take(MAX_ROWS).map(|r| r.iter().take(MAX_COLS).map(cell_text).collect()).collect();
+                (grid, rows, cols)
+            }),
+        };
+        let Some((grid, rows, cols)): Option<(Vec<Vec<String>>, usize, usize)> = sheet else { continue };
         out.push_str(&format!("<h2>{}</h2>", esc(&name)));
-        let (rows, cols) = range.get_size();
         if rows == 0 {
             out.push_str("<p class=note>empty</p>");
             continue;
         }
         out.push_str("<table>");
-        for row in range.rows().take(MAX_ROWS) {
+        for row in grid {
             out.push_str("<tr>");
-            for cell in row.iter().take(MAX_COLS) {
-                out.push_str(&format!("<td>{}</td>", esc(&cell.to_string())));
+            for cell in row {
+                out.push_str(&format!("<td>{}</td>", esc(&cell)));
             }
             out.push_str("</tr>");
         }
@@ -463,6 +475,55 @@ fn sheets(path: &Path) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+/// One xlsx sheet, cell by cell: two far-apart cells would otherwise make
+/// calamine allocate everything between them.
+fn xlsx_grid<R: Read + std::io::Seek>(x: &mut calamine::Xlsx<R>, name: &str) -> Option<(Vec<Vec<String>>, usize, usize)> {
+    use calamine::{Data, DataRef};
+    let mut reader = x.worksheet_cells_reader(name).ok()?;
+    let mut cells: Vec<(u32, u32, String)> = Vec::new();
+    let (mut top, mut left, mut bottom, mut right) = (u32::MAX, u32::MAX, 0, 0);
+    while let Ok(Some(cell)) = reader.next_cell() {
+        if matches!(cell.get_value(), DataRef::Empty) {
+            continue;
+        }
+        let (row, col) = cell.get_position();
+        (top, left, bottom, right) = (top.min(row), left.min(col), bottom.max(row), right.max(col));
+        if ((row - top) as usize) < MAX_ROWS && cells.len() < MAX_ROWS * MAX_COLS {
+            cells.push((row, col, cell_text(&Data::from(cell.get_value().clone()))));
+        }
+    }
+    if top == u32::MAX {
+        return Some((Vec::new(), 0, 0));
+    }
+    let (rows, cols) = ((bottom - top) as usize + 1, (right - left) as usize + 1);
+    let mut grid = vec![vec![String::new(); cols.min(MAX_COLS)]; rows.min(MAX_ROWS)];
+    for (row, col, text) in cells {
+        if let Some(slot) = grid.get_mut((row - top) as usize).and_then(|r| r.get_mut((col - left) as usize)) {
+            *slot = text;
+        }
+    }
+    Some((grid, rows, cols))
+}
+
+/// A cell the way a spreadsheet shows it: dates and times, not serial numbers.
+fn cell_text(cell: &calamine::Data) -> String {
+    let calamine::Data::DateTime(t) = cell else { return cell.to_string() };
+    if t.is_duration() {
+        let s = (t.as_f64() * 86400.0).round() as i64;
+        let sign = if s < 0 { "-" } else { "" };
+        return format!("{sign}{}:{:02}:{:02}", s.abs() / 3600, s.abs() / 60 % 60, s.abs() % 60);
+    }
+    let (y, mo, d, h, mi, s, _) = t.to_ymd_hms_milli();
+    let time = if s == 0 { format!("{h:02}:{mi:02}") } else { format!("{h:02}:{mi:02}:{s:02}") };
+    if t.as_f64() < 1.0 {
+        time
+    } else if (h, mi, s) == (0, 0, 0) {
+        format!("{y}-{mo:02}-{d:02}")
+    } else {
+        format!("{y}-{mo:02}-{d:02} {time}")
+    }
 }
 
 /// epub: a contents page listing the spine; chapters come from the zip.
@@ -664,6 +725,19 @@ pub fn rtf_to_html(b: &[u8]) -> String {
                     if n == b'~' {
                         text("\u{a0}", &st, &mut out, &mut open_b, &mut open_i);
                     }
+                    // A backslash before a line break ends the paragraph;
+                    // TextEdit writes every one this way.
+                    if (n == b'\r' || n == b'\n') && !st.0 {
+                        if open_b {
+                            out.push_str("</b>");
+                            open_b = false;
+                        }
+                        if open_i {
+                            out.push_str("</i>");
+                            open_i = false;
+                        }
+                        out.push_str("</p><p>");
+                    }
                     i += 1;
                 }
             }
@@ -781,43 +855,72 @@ pub fn word97_text(path: &Path) -> Result<String, String> {
 pub fn ppt97_html(path: &Path) -> Result<String, String> {
     let s = ole_stream(path, "PowerPoint Document")?;
     let mut slides: Vec<Vec<String>> = Vec::new();
+    let mut outline: Vec<Vec<String>> = Vec::new();
+    /// Each record in `b`: its version and instance, type and contents.
+    fn records(b: &[u8]) -> impl Iterator<Item = (u16, u16, &[u8])> {
+        let mut i = 0;
+        std::iter::from_fn(move || {
+            let h = b.get(i..i + 8)?;
+            let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
+            let body = &b[i + 8..i.saturating_add(8).saturating_add(len).min(b.len())];
+            i = i.saturating_add(8).saturating_add(len);
+            Some((u16::from_le_bytes([h[0], h[1]]), u16::from_le_bytes([h[2], h[3]]), body))
+        })
+    }
+    fn atom_text(kind: u16, body: &[u8]) -> Option<String> {
+        match kind {
+            0x0FA0 => {
+                let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                Some(String::from_utf16_lossy(&units))
+            }
+            0x0FA8 => Some(body.iter().map(|&c| cp1252(c)).collect()),
+            _ => None,
+        }
+    }
     // Walk records; containers (version 0xF) are entered, not skipped.
-    fn walk(b: &[u8], slides: &mut Vec<Vec<String>>, depth: u32) {
+    fn walk(b: &[u8], slides: &mut Vec<Vec<String>>, outline: &mut Vec<Vec<String>>, depth: u32) {
         // Real files nest a few levels; a crafted one would overflow the stack.
         if depth > 64 {
             return;
         }
-        let mut i = 0;
-        while i + 8 <= b.len() {
-            let ver_inst = u16::from_le_bytes([b[i], b[i + 1]]);
-            let kind = u16::from_le_bytes([b[i + 2], b[i + 3]]);
-            let len = u32::from_le_bytes([b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) as usize;
-            let body = &b[i + 8..(i + 8 + len).min(b.len())];
+        for (ver_inst, kind, body) in records(b) {
             match kind {
                 0x03EE => {
                     slides.push(Vec::new());
-                    walk(body, slides, depth + 1);
+                    walk(body, slides, outline, depth + 1);
                 }
-                0x03F8 | 0x0FF0 | 0x03F0 => {} // masters, list of slide text, notes: skip
-                0x0FA0 => {
-                    let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                    if let Some(sl) = slides.last_mut() {
-                        sl.push(String::from_utf16_lossy(&units));
+                // The slides' own list (not the masters' or notes'): a marker
+                // per slide, each followed by that slide's placeholder text.
+                0x0FF0 if ver_inst >> 4 == 0 => {
+                    outline.clear();
+                    for (_, kind, body) in records(body) {
+                        if kind == 0x03F3 {
+                            outline.push(Vec::new());
+                        } else if let (Some(t), Some(slide)) = (atom_text(kind, body), outline.last_mut()) {
+                            slide.push(t);
+                        }
                     }
                 }
-                0x0FA8 => {
-                    if let Some(sl) = slides.last_mut() {
-                        sl.push(body.iter().map(|&c| cp1252(c)).collect());
+                0x03F8 | 0x0FF0 | 0x03F0 => {} // masters, notes: skip
+                _ => match atom_text(kind, body) {
+                    Some(t) => {
+                        if let Some(slide) = slides.last_mut() {
+                            slide.push(t);
+                        }
                     }
-                }
-                _ if ver_inst & 0x000F == 0x000F => walk(body, slides, depth + 1),
-                _ => {}
+                    None if ver_inst & 0x000F == 0x000F => walk(body, slides, outline, depth + 1),
+                    None => {}
+                },
             }
-            i += 8 + len;
         }
     }
-    walk(&s, &mut slides, 0);
-    let slides: Vec<_> = slides.into_iter().filter(|s| !s.is_empty()).collect();
+    walk(&s, &mut slides, &mut outline, 0);
+    slides.resize(slides.len().max(outline.len()), Vec::new());
+    for (slide, mut titles) in slides.iter_mut().zip(outline) {
+        titles.append(slide);
+        *slide = titles;
+    }
+    slides.retain(|s| !s.is_empty());
     if slides.is_empty() {
         return Err("no slide text found".into());
     }

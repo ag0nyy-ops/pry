@@ -318,16 +318,22 @@ pub struct Editor {
     pub goto: Option<String>,
     goto_focus: bool,
     pub message: Option<String>,
+    /// Size and time on disk as last read or saved, to notice another
+    /// program's changes.
+    stamp: Option<Stamp>,
     /// An egui id for keyboard focus.
     id: egui::Id,
 }
 
 impl Editor {
     pub fn open(path: &Path) -> Result<Editor, String> {
+        // Taken before the read, so a write during it counts as a change.
+        let stamp = stamp(path);
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let (lang, plain) = kind_of(path);
         let mut e = Editor::from_bytes(path, &bytes, lang);
         e.plain = plain;
+        e.stamp = stamp;
         Ok(e)
     }
 
@@ -364,8 +370,15 @@ impl Editor {
             goto: None,
             goto_focus: false,
             message,
+            stamp: None,
             id: egui::Id::unique(("editor", path.to_path_buf())),
         }
+    }
+
+    #[cfg(test)]
+    pub fn insert_for_test(&mut self, s: &str) {
+        self.rope.insert(0, s);
+        self.dirty = true;
     }
 
     #[cfg(test)]
@@ -499,6 +512,12 @@ impl Editor {
     // -----------------------------------------------------------------------
     // Saving
 
+    /// Whether the file was changed or deleted by something else since it
+    /// was read or saved.
+    pub fn changed_on_disk(&self) -> bool {
+        self.stamp.is_some() && stamp(&self.path) != self.stamp
+    }
+
     /// Writes a temp file next to the original, then swaps it in with
     /// ReplaceFileW (which keeps the original's ACL and attributes); a new
     /// file is renamed into place.
@@ -526,9 +545,15 @@ impl Editor {
         }
         let res = if target.exists() { replace_file(&target, &tmp) } else { std::fs::rename(&tmp, &target).map_err(|e| e.to_string()) };
         if let Err(e) = res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            if target.exists() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            // ReplaceFileW can fail after the original is gone, which leaves
+            // the temp file as the only copy: never delete it then.
+            std::fs::rename(&tmp, &target).map_err(|_| format!("{e}. Your text is in {}", tmp.display()))?;
         }
+        self.stamp = stamp(&self.path);
         self.dirty = false;
         self.message = Some("saved".into());
         Ok(())
@@ -571,7 +596,7 @@ impl Editor {
     fn word_bound(&self, from: usize, dir: i32) -> usize {
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
         let len = self.rope.len_chars();
-        let mut i = from;
+        let mut i = from.min(len);
         if dir < 0 {
             while i > 0 && !is_word(self.rope.char(i - 1)) {
                 i -= 1;
@@ -843,6 +868,11 @@ impl Editor {
     /// Shades for the visible byte range: (start, end, shade), later ones
     /// drawn over earlier ones.
     fn spans(&self, range: Range<usize>) -> Vec<(usize, usize, Shade)> {
+        // An empty first line asks for 0..0, and tree-sitter reads an end of 0
+        // as the end of the file: every frame would shade the whole file.
+        if range.is_empty() {
+            return Vec::new();
+        }
         if let Some(p) = self.plain {
             let mut out = Vec::new();
             let mut l = self.rope.byte_to_line(range.start);
@@ -892,9 +922,10 @@ impl Editor {
         self.rows = visible;
 
         let resp = ui.interact(text_rect, self.id, Sense::click_and_drag());
-        if resp.clicked() || resp.drag_started() {
+        if resp.clicked() || resp.drag_started() || ui.memory(|m| m.focused().is_none()) {
             resp.request_focus();
         }
+        ui.memory_mut(|m| m.set_focus_lock_filter(self.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
         let focused = ui.memory(|m| m.focused().is_none() || m.has_focus(self.id));
         if focused {
             self.handle_keys(ui, visible);
@@ -918,7 +949,7 @@ impl Editor {
             let disp = ((p.x - text_x) / glyph).round().max(0.0) as usize + self.left_cols;
             let c = self.rope.line_to_char(l) + self.display_to_col(l, disp);
             if resp.double_clicked() {
-                self.anchor = Some(self.word_bound(c + 1, -1));
+                self.anchor = Some(self.word_bound((c + 1).min(self.rope.len_chars()), -1));
                 self.cursor = self.word_bound(c, 1);
             } else if resp.drag_started() || resp.clicked() {
                 let shift = ui.input(|i| i.modifiers.shift);
@@ -944,7 +975,14 @@ impl Editor {
         let last = (self.top + visible + 1).min(self.lines());
         let start_byte = self.rope.line_to_byte(self.top);
         let end_byte = self.rope.line_to_byte(last);
-        let spans = self.spans(start_byte..end_byte);
+        // Only the drawn part of each line: a minified file is one long line.
+        let spans: Vec<_> = (self.top..last)
+            .flat_map(|l| {
+                let a = self.rope.line_to_char(l);
+                let b = a + self.line_len(l).min(MAX_LINE_CHARS);
+                self.spans(self.rope.char_to_byte(a)..self.rope.char_to_byte(b))
+            })
+            .collect();
         let errors: Vec<Range<usize>> = self.syntax.as_ref().map(|s| s.errors.iter().filter(|r| r.end > start_byte && r.start < end_byte).cloned().collect()).unwrap_or_default();
         let sel = self.selection();
 
@@ -1162,6 +1200,13 @@ impl Editor {
 
 /// The temp file's name. A dotfile keeps its own name in front, so a
 /// leftover `.env.pry-1.tmp` still matches a `.env*` ignore rule.
+type Stamp = (u64, std::time::SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
 fn temp_name(name: &str) -> String {
     let dot = if name.starts_with('.') { "" } else { "." };
     format!("{dot}{name}.pry-{}.tmp", std::process::id())
@@ -1191,6 +1236,43 @@ mod tests {
         let mut e = Editor::from_bytes(Path::new(r"C:\x\t.rs"), text.as_bytes(), lang);
         e.editing = true;
         e
+    }
+
+    #[test]
+    fn double_click_past_the_end_selects_nothing_and_does_not_panic() {
+        for text in ["", "one two"] {
+            let e = ed(text, None);
+            let len = e.rope.len_chars();
+            assert_eq!(e.word_bound(len + 1, -1), e.word_bound(len, -1));
+            assert_eq!(e.word_bound(len + 1, 1), len);
+        }
+    }
+
+    #[test]
+    fn a_blank_first_line_does_not_shade_the_whole_file() {
+        let mut e = ed("\nx = 1\ny = \"two\"\n", Some(Lang::Python));
+        wait_parse(&mut e);
+        // The first line's own range is 0..0, which tree-sitter reads as "to the end".
+        assert!(e.spans(0..0).is_empty());
+        assert!(!e.spans(1..e.rope.len_bytes()).is_empty());
+    }
+
+    #[test]
+    fn another_programs_change_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("pry-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        std::fs::write(&path, "A=1\n").unwrap();
+        let mut e = Editor::open(&path).unwrap();
+        assert!(!e.changed_on_disk());
+        e.insert_for_test("B=2\n");
+        e.save().unwrap();
+        assert!(!e.changed_on_disk());
+        std::fs::write(&path, "changed elsewhere\n").unwrap();
+        assert!(e.changed_on_disk());
+        std::fs::remove_file(&path).unwrap();
+        assert!(e.changed_on_disk());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn wait_parse(e: &mut Editor) {

@@ -14,6 +14,26 @@ pub enum Rejected {
     ReservedName,
 }
 
+/// A file another file refers to (a model's buffers or materials): only one
+/// beside it or below it, so opening a file can't reach another machine or
+/// an unrelated file.
+pub fn beside(file: &Path, name: &str) -> Option<PathBuf> {
+    safe_join(file.parent()?, name).ok()
+}
+
+/// The most one zip entry may unpack to. A tiny file can claim many gigabytes.
+pub const MAX_ENTRY_BYTES: u64 = 256 << 20;
+
+/// Reads to the end, failing rather than filling memory on a zip bomb.
+pub fn read_capped(r: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut v = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(r, MAX_ENTRY_BYTES + 1), &mut v)?;
+    if v.len() as u64 > MAX_ENTRY_BYTES {
+        return Err(std::io::Error::other("a part of the file is too big"));
+    }
+    Ok(v)
+}
+
 /// Returns `dest/entry` only if it stays inside `dest`. Entry names use `/`
 /// or `\`, as archives from any OS may.
 pub fn safe_join(dest: &Path, entry: &str) -> Result<PathBuf, Rejected> {
