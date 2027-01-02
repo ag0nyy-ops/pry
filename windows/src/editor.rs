@@ -293,6 +293,43 @@ pub struct Find {
     focus: bool,
 }
 
+impl Find {
+    pub fn new() -> Find {
+        Find { query: String::new(), replace: String::new(), replacing: false, focus: true }
+    }
+
+    pub fn focus(&mut self) {
+        self.focus = true;
+    }
+}
+
+/// A clickable word in a bar row; `x` moves past it.
+fn button(ui: &mut egui::Ui, r: Rect, x: &mut f32, kind: &str, label: &str) -> bool {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.0), Color32::WHITE);
+    let br = Rect::from_min_size(Pos2::new(*x, r.min.y), Vec2::new(galley.size().x + 8.0, r.height()));
+    let resp = ui.interact(br, ui.scope_id().with((kind, label)), Sense::click());
+    let c = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(160) };
+    ui.painter().galley(Pos2::new(*x + 4.0, r.center().y - galley.size().y / 2.0), galley, c);
+    *x = br.max.x + 4.0;
+    resp.clicked()
+}
+
+/// The find row, shared with the read-only view: the field, next and
+/// previous. Returns what was asked for and where the row's content ends.
+pub fn find_bar(ui: &mut egui::Ui, r: Rect, f: &mut Find) -> (bool, bool, f32) {
+    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "find", FontId::proportional(13.0), Color32::from_gray(150));
+    let field = Rect::from_min_size(Pos2::new(r.min.x + 40.0, r.min.y + 4.0), Vec2::new(220.0, 20.0));
+    let resp = ui.put(field, egui::TextEdit::singleline(&mut f.query));
+    if std::mem::take(&mut f.focus) {
+        resp.request_focus();
+    }
+    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let mut x = field.max.x + 12.0;
+    let next = button(ui, r, &mut x, "findbtn", "next");
+    let prev = button(ui, r, &mut x, "findbtn", "previous");
+    (next || enter, prev, x)
+}
+
 pub struct Editor {
     rope: Rope,
     pub path: PathBuf,
@@ -1145,26 +1182,10 @@ impl Editor {
         }
         if self.find.is_some() {
             let r = Rect::from_min_size(body.min + Vec2::new(0.0, h), Vec2::new(body.width(), row));
-            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "find", FontId::proportional(13.0), Color32::from_gray(150));
             let f = self.find.as_mut().unwrap();
-            let field = Rect::from_min_size(Pos2::new(r.min.x + 40.0, r.min.y + 4.0), Vec2::new(220.0, 20.0));
-            let resp = ui.put(field, egui::TextEdit::singleline(&mut f.query));
-            if std::mem::take(&mut f.focus) {
-                resp.request_focus();
-            }
-            let (q, enter) = (f.query.clone(), resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+            let (next, prev, mut x) = find_bar(ui, r, f);
+            let q = f.query.clone();
             let replacing = f.replacing && self.editing;
-            let mut x = field.max.x + 12.0;
-            let mut button = |ui: &mut egui::Ui, label: &str| {
-                let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.0), Color32::WHITE);
-                let br = Rect::from_min_size(Pos2::new(x, r.min.y), Vec2::new(galley.size().x + 8.0, row));
-                let resp = ui.interact(br, ui.scope_id().with(("findbtn", label)), Sense::click());
-                let c = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(160) };
-                ui.painter().galley(Pos2::new(x + 4.0, r.center().y - galley.size().y / 2.0), galley, c);
-                x = br.max.x + 4.0;
-                resp.clicked()
-            };
-            let (next, prev) = (button(ui, "next"), button(ui, "previous"));
             let mut rep = (String::new(), false, false);
             if replacing {
                 let rx = x + 12.0;
@@ -1174,19 +1195,10 @@ impl Editor {
                 ui.put(field, egui::TextEdit::singleline(&mut f.replace));
                 rep.0 = f.replace.clone();
                 x = field.max.x + 12.0;
-                let mut button = |ui: &mut egui::Ui, label: &str| {
-                    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.0), Color32::WHITE);
-                    let br = Rect::from_min_size(Pos2::new(x, r.min.y), Vec2::new(galley.size().x + 8.0, row));
-                    let resp = ui.interact(br, ui.scope_id().with(("repbtn", label)), Sense::click());
-                    let c = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(160) };
-                    ui.painter().galley(Pos2::new(x + 4.0, r.center().y - galley.size().y / 2.0), galley, c);
-                    x = br.max.x + 4.0;
-                    resp.clicked()
-                };
-                rep.1 = button(ui, "replace");
-                rep.2 = button(ui, "all");
+                rep.1 = button(ui, r, &mut x, "repbtn", "replace");
+                rep.2 = button(ui, r, &mut x, "repbtn", "all");
             }
-            if next || enter {
+            if next {
                 self.find_next(&q, false);
             }
             if prev {
