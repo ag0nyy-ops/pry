@@ -149,10 +149,12 @@ fn system_tar() -> PathBuf {
 pub fn list(path: &Path, format: Format) -> Result<Vec<Entry>, Error> {
     match format {
         Format::Zip => {
-            let mut z = zip::ZipArchive::new(BufReader::new(File::open(path).map_err(other)?)).map_err(other)?;
+            let z = zip::ZipArchive::new(BufReader::new(File::open(path).map_err(other)?)).map_err(other)?;
             let mut out = Vec::with_capacity(z.len());
             for i in 0..z.len() {
-                let f = z.by_index_raw(i).map_err(other)?;
+                // From the central directory alone: by_index_raw would also
+                // seek to and read every entry's local header.
+                let f = z.by_index_data(i).map_err(other)?;
                 out.push(Entry {
                     name: f.name().map(|n| n.into_owned()).unwrap_or_else(|_| format!("entry {i}")),
                     size: f.size(),
@@ -1134,6 +1136,23 @@ mod tests {
         // No hidden temp folder left behind.
         assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Times the listing of a zip with many entries (`cargo test -- --ignored
+    /// --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_zip_listing() {
+        let path = tmp("many").join("many.zip");
+        let mut w = zip::ZipWriter::new(File::create(&path).unwrap());
+        for i in 0..20_000 {
+            w.start_file(format!("f/{i}.txt"), zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(&[7; 4000]).unwrap();
+        }
+        w.finish().unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(list(&path, Format::Zip).unwrap().len(), 20_000);
+        println!("listed 20000 entries in {:?}", t.elapsed());
     }
 
     #[test]

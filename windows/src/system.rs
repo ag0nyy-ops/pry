@@ -23,7 +23,7 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 /// Runs on a worker thread; directory listing is file IO.
 pub fn neighbour(current: &Path, step: i32) -> Option<PathBuf> {
     let dir = current.parent()?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
@@ -33,16 +33,20 @@ pub fn neighbour(current: &Path, step: i32) -> Option<PathBuf> {
             const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
             e.path() == current || e.metadata().is_ok_and(|m| m.file_attributes() & HIDDEN_OR_SYSTEM == 0)
         })
-        .map(|e| e.path())
+        // The sort key is made once per file, not on every comparison.
+        .map(|e| {
+            let path = e.path();
+            (name_of(&path), path)
+        })
         .collect();
     if files.len() < 2 {
         return None;
     }
-    files.sort_by(|a, b| natural_cmp(&name_of(a), &name_of(b)));
+    files.sort_by(|a, b| natural_cmp(&a.0, &b.0));
     let me = name_of(current);
-    let i = files.iter().position(|p| name_of(p) == me)? as i64;
+    let i = files.iter().position(|f| f.0 == me)? as i64;
     let n = files.len() as i64;
-    Some(files[((i + step as i64) % n + n) as usize % n as usize].clone())
+    Some(files.swap_remove((i + step as i64).rem_euclid(n) as usize).1)
 }
 
 fn name_of(p: &Path) -> String {
