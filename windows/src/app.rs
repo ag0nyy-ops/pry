@@ -122,6 +122,8 @@ pub struct App {
     /// This process is the session's resident pry: closing the window hides
     /// it to the tray instead of quitting.
     resident_on: bool,
+    /// This process holds the single-instance pipe, tray shown or not.
+    listening: bool,
     tray: Option<resident::Tray>,
     quitting: bool,
     /// Hiding to the tray takes two frames: one to draw the empty window (so
@@ -288,6 +290,7 @@ impl App {
             _ => 0,
         };
         win::style_main_window(hwnd);
+        win::guard_shutdown(hwnd);
         cc.egui_ctx.set_fonts(system_fonts());
         // Ctrl+= and Ctrl+- zoom the text and hex views, not the whole UI.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -352,6 +355,7 @@ impl App {
             archive_needs_password: false,
             return_to: None,
             resident_on: false,
+            listening: false,
             tray: None,
             quitting: false,
             hide_stage: 0,
@@ -418,6 +422,11 @@ impl App {
         if !listening {
             return;
         }
+        self.listening = true;
+        self.start_tray(ctx);
+    }
+
+    fn start_tray(&mut self, ctx: &egui::Context) {
         self.resident_on = true;
         let (tx, c, hwnd) = (self.tx.clone(), ctx.clone(), self.hwnd);
         self.tray = resident::Tray::start(move |cmd| {
@@ -438,9 +447,31 @@ impl App {
         }
     }
 
+    /// Saves, after asking if another program changed the file meanwhile.
+    fn save_asking(hwnd: isize, e: &mut editor::Editor) -> bool {
+        if e.changed_on_disk() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+            let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let text: Vec<u16> = format!("{name} was changed or deleted by another program. Replace it with your version?").encode_utf16().chain(Some(0)).collect();
+            let title: Vec<u16> = "pry".encode_utf16().chain(Some(0)).collect();
+            if unsafe { MessageBoxW(hwnd as _, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) } != IDYES {
+                e.message = Some("not saved".into());
+                return false;
+            }
+        }
+        match e.save() {
+            Ok(()) => true,
+            Err(err) => {
+                e.message = Some(format!("couldn't save: {err}"));
+                false
+            }
+        }
+    }
+
     /// Before anything that would drop unsaved edits: ask. Yes saves first,
     /// No discards, Cancel stays. True means go ahead.
     fn confirm_leave(&mut self) -> bool {
+        let hwnd = self.hwnd;
         let Content::Editor(e) = &mut self.content else { return true };
         if !e.dirty {
             return true;
@@ -451,27 +482,30 @@ impl App {
         let title: Vec<u16> = "pry".encode_utf16().chain(Some(0)).collect();
         let answer = unsafe { MessageBoxW(self.hwnd as _, text.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) };
         match answer {
-            IDYES => match e.save() {
-                Ok(()) => true,
-                Err(err) => {
-                    e.message = Some(format!("couldn't save: {err}"));
-                    false
-                }
-            },
+            IDYES => Self::save_asking(hwnd, e),
             IDCANCEL => false,
             _ => true,
         }
     }
 
     fn save_editor(&mut self) {
+        let hwnd = self.hwnd;
         if let Content::Editor(e) = &mut self.content {
             // Unsaved edits stay saveable after editing is switched off.
             if e.dirty {
-                if let Err(err) = e.save() {
-                    e.message = Some(format!("couldn't save: {err}"));
-                }
+                Self::save_asking(hwnd, e);
             }
         }
+    }
+
+    /// A file pulled out of an archive lives in a folder pry deletes on
+    /// quit, so nothing may be saved next to it.
+    fn refuse_in_preview(&mut self) -> bool {
+        let preview = self.path.as_deref().is_some_and(archive::is_preview);
+        if preview {
+            self.notice = Some(("this is a temporary copy from an archive: extract the archive first".into(), Instant::now()));
+        }
+        preview
     }
 
     fn editor_editing(&self) -> bool {
@@ -481,6 +515,9 @@ impl App {
     /// Extracts the open archive next to itself, with progress in the
     /// convert row.
     fn start_extract(&mut self, ctx: &egui::Context) {
+        if self.job_running() || self.refuse_in_preview() {
+            return;
+        }
         let (Some(path), Content::Archive(v)) = (self.path.clone(), &self.content) else { return };
         if v.encrypted && self.archive_password.is_empty() {
             self.archive_needs_password = true;
@@ -587,6 +624,7 @@ impl App {
         if self.resident_on {
             self.to_tray(ctx);
         } else {
+            self.quitting = true; // already asked
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -594,7 +632,9 @@ impl App {
     fn set_resident(&mut self, ctx: &egui::Context, on: bool) {
         let _ = resident::set_enabled(on);
         if on && !self.resident_on {
-            if let resident::Claim::Server(s) = resident::claim() {
+            if self.listening {
+                self.start_tray(ctx);
+            } else if let resident::Claim::Server(s) = resident::claim() {
                 self.start_resident(ctx, s);
             }
         } else if !on {
@@ -665,6 +705,8 @@ impl App {
         std::thread::Builder::new()
             .name("open".into())
             .spawn(move || {
+                let (panicked, failed, repaint) = (tx.clone(), path.clone(), ctx.clone());
+                let opening = std::panic::AssertUnwindSafe(move || {
                 let mut head = Vec::with_capacity(detect::HEAD_LEN);
                 let read = std::fs::File::open(&path).and_then(|f| f.take(detect::HEAD_LEN as u64).read_to_end(&mut head));
                 if let Err(e) = read {
@@ -761,7 +803,7 @@ impl App {
                         }
                     }
                     // Text up to 50 MB opens in the editor (read-only until Ctrl+Shift+E);
-                    // bigger files stay in the memory-mapped view, without shading.
+                    // bigger files stay in the read-only view, without shading.
                     Kind::Text if std::fs::metadata(&path).is_ok_and(|m| m.len() <= editor::MAX_EDIT_BYTES) => match editor::Editor::open(&path) {
                         Ok(e) => {
                             let _ = tx.send(Msg::Editor { id, editor: Box::new(e) });
@@ -821,6 +863,12 @@ impl App {
                     }
                 }
                 ctx.request_repaint();
+                });
+                if std::panic::catch_unwind(opening).is_err() {
+                    let banner = Some("couldn't read this file as its type, shown as hex".into());
+                    let _ = panicked.send(Msg::View { id, src: Source::open(&failed), mode: Mode::Hex, banner });
+                    repaint.request_repaint();
+                }
             })
             .ok();
     }
@@ -900,7 +948,7 @@ impl App {
                 }
                 Msg::Html(id, e) if id == self.open_id => self.page_event(ctx, e),
                 Msg::Remote { req, reply, received, shown } => {
-                    self.hide_stage = 0;
+                    self.unhide();
                     if req.compress {
                         let Some(p) = req.path else { continue };
                         if !self.confirm_leave() {
@@ -920,6 +968,15 @@ impl App {
                                     p.stop();
                                 }
                                 self.open_id += 1;
+                                if let Some(p) = &self.player {
+                                    p.stop();
+                                }
+                                self.wave = None;
+                                self.wave_for = None;
+                                self.timeline.clear();
+                                self.pending_media = None;
+                                self.pending_page = None;
+                                self.return_to = None;
                                 self.path = None;
                                 self.content = Content::Compress { sources: vec![p], out: archive::Out::Zip, last: Instant::now() };
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("compress - pry".into()));
@@ -952,7 +1009,7 @@ impl App {
                 Msg::Editor { id, mut editor } if id == self.open_id => {
                     // A file pulled out of an archive is a temp copy: saving
                     // it would be thrown away with the temp folder.
-                    if self.return_to.is_some() {
+                    if self.return_to.is_some() || archive::is_preview(&editor.path) {
                         editor.editable = false;
                         editor.message = Some("inside an archive, so read-only".into());
                     }
@@ -979,7 +1036,7 @@ impl App {
                     self.return_to = Some(archive);
                 }
                 Msg::Tray(cmd) => match cmd {
-                    resident::TrayCmd::Open => self.hide_stage = 0,
+                    resident::TrayCmd::Open => self.unhide(),
                     resident::TrayCmd::ToggleResident => self.set_resident(ctx, !resident::enabled()),
                     resident::TrayCmd::ToggleAutostart => {
                         let _ = resident::set_autostart(!resident::autostart());
@@ -1007,9 +1064,7 @@ impl App {
     }
 
     fn step_file(&mut self, step: i32) {
-        if !self.confirm_leave() {
-            return;
-        }
+        // `open` asks about unsaved edits.
         let Some(cur) = self.path.clone() else { return };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1128,7 +1183,12 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-            Content::View(_) | Content::Editor(_) => self.open(ctx, path),
+            Content::View(_) | Content::Editor(_) => {
+                // Still the same file: keep the way back to its archive.
+                let back = self.return_to.clone();
+                self.open(ctx, path);
+                self.return_to = back;
+            }
             _ => {}
         }
     }
@@ -1177,6 +1237,13 @@ impl App {
         }
     }
 
+    /// Calls off a pending hide, including the see-through first frame of
+    /// `--tray`.
+    fn unhide(&mut self) {
+        self.hide_stage = 0;
+        win::set_transparent(self.hwnd, false);
+    }
+
     fn job_running(&self) -> bool {
         self.convert_job.as_ref().is_some_and(|j| !j.state().is_over())
     }
@@ -1190,7 +1257,7 @@ impl App {
             Some(timeline::Action::Seek(t)) => p.seek_absolute(t),
             Some(timeline::Action::TogglePlay) => p.toggle_pause(),
             Some(timeline::Action::Save { start, end, exact }) => {
-                if let Some(path) = self.path.clone() {
+                if let (false, Some(path)) = (self.refuse_in_preview(), self.path.clone()) {
                     let c = ui.ctx().clone();
                     self.convert_job = Some(convert::clip(&path, start, end, exact, system::find_tool("ffmpeg.exe"), system::find_tool("ffprobe.exe"), move || c.request_repaint()));
                     self.convert_open = true;
@@ -1732,7 +1799,7 @@ impl App {
         match action {
             Do::Nothing => {}
             Do::Start(t) => {
-                if let Some(src) = self.path.clone() {
+                if let (false, Some(src)) = (self.refuse_in_preview(), self.path.clone()) {
                     let c = ui.ctx().clone();
                     self.convert_job = Some(convert::Job::start(
                         &src,
@@ -1898,6 +1965,26 @@ impl eframe::App for App {
     /// launches and tray commands are handled either way.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_messages(ctx);
+        // The close button: to the tray when resident. Here and not in `ui`,
+        // which doesn't run while the window is minimized.
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            let dirty = matches!(&self.content, Content::Editor(e) if e.dirty);
+            if self.resident_on || dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if dirty {
+                    win::show_window(self.hwnd);
+                }
+                if self.confirm_leave() {
+                    if self.resident_on {
+                        win::show_window(self.hwnd);
+                        self.to_tray(ctx);
+                    } else {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1912,22 +1999,6 @@ impl eframe::App for App {
             win::set_transparent(self.hwnd, false);
             self.warm_player(&ctx);
         }
-        // The close button: to the tray when resident.
-        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
-            let dirty = matches!(&self.content, Content::Editor(e) if e.dirty);
-            if self.resident_on || dirty {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if self.confirm_leave() {
-                    if self.resident_on {
-                        self.to_tray(&ctx);
-                    } else {
-                        self.quitting = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                }
-            }
-        }
-
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(first) = dropped.into_iter().next() {
             self.open(&ctx, first);
@@ -2012,6 +2083,7 @@ impl eframe::App for App {
         if let Some(r) = strip {
             self.timeline_ui(ui, r);
         }
+        win::set_unsaved(self.hwnd, matches!(&self.content, Content::Editor(e) if e.dirty));
         self.bench_tick(&ctx);
         if self.hide_stage == 1 {
             // This empty frame is what the window shows next time; hide on

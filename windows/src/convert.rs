@@ -298,7 +298,9 @@ impl Job {
         let worker = std::thread::Builder::new()
             .name("convert".into())
             .spawn(move || {
-                let end = match run(&src, &st, &ca, &ch, &on_change) {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&src, &st, &ca, &ch, &on_change)))
+                    .unwrap_or_else(|_| Err("something went wrong reading the file".into()));
+                let end = match done {
                     Ok(p) => State::Finished(p),
                     Err(_) if ca.load(Ordering::Relaxed) => State::Cancelled,
                     Err(e) => State::Failed(e),
@@ -447,7 +449,13 @@ fn run_ffmpeg(
     let errors = errors.join().unwrap_or_default();
     let ok = matches!(status, Some(Ok(s)) if s.success());
     if ok && !cancel.load(Ordering::Relaxed) {
-        return Ok(());
+        let done = match &*state.lock().unwrap() {
+            State::Running { done, .. } => *done,
+            _ => 0.0,
+        };
+        let Some(total) = total.filter(|&t| cut_short(done, t, &errors)) else { return Ok(()) };
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("only {done:.0} of {total:.0} seconds could be read (is the file damaged or incomplete?), so nothing was saved"));
     }
     let _ = std::fs::remove_file(tmp);
     if cancel.load(Ordering::Relaxed) {
@@ -457,6 +465,14 @@ fn run_ffmpeg(
         Some(Ok(s)) => format!("ffmpeg stopped with {s}"),
         _ => "ffmpeg stopped".into(),
     }))
+}
+
+/// True when the output is well short of what was asked for and ffmpeg
+/// reported damage. Either alone is normal: audio often ends before the video
+/// does, and harmless errors are common.
+fn cut_short(done: f64, total: f64, errors: &[String]) -> bool {
+    const DAMAGE: [&str; 5] = ["partial file", "invalid data found", "ended prematurely", "truncat", "corrupt"];
+    done < total - (total * 0.1).max(2.0) && errors.iter().any(|e| DAMAGE.iter().any(|d| e.to_ascii_lowercase().contains(d)))
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +494,13 @@ pub fn clip_args(input: &Path, output: &Path, start: f64, len: f64, exact: bool,
         a.push(video_bitrate(probe.video).to_string());
         a.extend(s(&["-pix_fmt", "nv12", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]));
     } else {
-        a.extend(s(&["-map", "0", "-dn", "-ignore_unknown", "-c", "copy", "-avoid_negative_ts", "make_zero"]));
+        a.extend(s(&["-map", "0", "-dn", "-ignore_unknown", "-c", "copy"]));
+        // A copied FLAC keeps the whole song's length in its header, so its
+        // audio is re-encoded, which is still lossless.
+        if output.extension().is_some_and(|e| e.eq_ignore_ascii_case("flac")) {
+            a.extend(s(&["-c:a", "flac"]));
+        }
+        a.extend(s(&["-avoid_negative_ts", "make_zero"]));
     }
     a.push(abs(output));
     a
@@ -527,7 +549,7 @@ pub fn clip(source: &Path, start: f64, end: f64, exact: bool, ffmpeg: Option<Pat
 fn run_image(src: &Path, target: Target, state: &Mutex<State>, cancel: &AtomicBool, on_change: &dyn Fn()) -> Result<PathBuf, String> {
     *state.lock().unwrap() = State::Running { done: 0.0, total: None };
     on_change();
-    let decoded = crate::picture::decode(src)?;
+    let (decoded, animated) = decode_for_convert(src)?;
     if decoded.width != decoded.full_width || decoded.height != decoded.full_height {
         // The viewer's size cap would silently shrink the output.
         return Err(format!("this image is {} x {}, bigger than pry converts (8192 px a side, 40 MP)", decoded.full_width, decoded.full_height));
@@ -536,7 +558,11 @@ fn run_image(src: &Path, target: Target, state: &Mutex<State>, cancel: &AtomicBo
         return Err("cancelled".into());
     }
     let dir = src.parent().ok_or("the file has no folder")?;
-    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "converted".into());
+    let mut stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "converted".into());
+    if animated {
+        // Say so in the name: the other frames aren't in it.
+        stem.push_str(" first frame");
+    }
     let tmp = temp_output(dir, &stem, target.ext());
     if let Err(e) = crate::picture::encode(&decoded, target.ext(), &tmp) {
         let _ = std::fs::remove_file(&tmp);
@@ -554,6 +580,31 @@ fn run_image(src: &Path, target: Target, state: &Mutex<State>, cancel: &AtomicBo
     Ok(fin)
 }
 
+/// The picture to convert, the way the viewer reads it, and whether the file
+/// holds more frames than that.
+fn decode_for_convert(src: &Path) -> Result<(crate::picture::Decoded, bool), String> {
+    use crate::art::Art;
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(src).and_then(|f| f.take(crate::detect::HEAD_LEN as u64).read_to_end(&mut head)).map_err(|e| e.to_string())?;
+    let ext = src.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let first = |f: crate::picture::Frames| {
+        let (width, height, more) = (f.width, f.height, f.frames.len() > 1);
+        let (rgba, _) = f.frames.into_iter().next().ok_or("no picture inside")?;
+        Ok((crate::picture::Decoded { rgba, width, height, full_width: width, full_height: height, frames: 1, via: "pry" }, more))
+    };
+    match crate::art::open(src, crate::detect::detect(&head, &ext).name, &ext, &head) {
+        Some(Ok(Art::Still(d, _))) => Ok((d, false)),
+        Some(Ok(Art::Anim(f, _))) => first(f),
+        Some(Ok(Art::Svg(_))) => Err("pry can't convert svg yet".into()),
+        Some(Err(e)) => Err(e),
+        None => match crate::picture::decode_animation(src) {
+            Some(Ok(f)) if f.frames.len() > 1 => Ok((crate::picture::decode(src)?, true)),
+            _ => Ok((crate::picture::decode(src)?, false)),
+        },
+    }
+}
+
 /// A probe with nothing in it means ffprobe failed; let ffmpeg decide then.
 fn ffprobe_ran(p: &Probe) -> bool {
     p.duration.is_some() || p.has_audio || p.video.is_some()
@@ -567,6 +618,22 @@ pub fn show_in_folder(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_off_source_is_not_called_saved() {
+        let damaged = ["[mov @ 0x1] stream 1, offset 0x2: partial file".to_string()];
+        assert!(cut_short(6.0, 20.0, &damaged));
+        assert!(!cut_short(19.0, 20.0, &damaged));
+        // Audio that ends early, with nothing wrong reported.
+        assert!(!cut_short(6.0, 20.0, &[]));
+    }
+
+    #[test]
+    fn a_flac_clip_re_encodes_its_audio() {
+        let args = |out: &str| clip_args(Path::new("in.flac"), Path::new(out), 1.0, 2.0, false, &Probe::default()).join(" ");
+        assert!(args("out.flac").contains("-c copy -c:a flac"));
+        assert!(!args("out.mp3").contains("-c:a flac"));
+    }
 
     #[test]
     fn targets_parse_and_describe() {

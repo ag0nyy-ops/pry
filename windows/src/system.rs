@@ -27,6 +27,12 @@ pub fn neighbour(current: &Path, step: i32) -> Option<PathBuf> {
         .ok()?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        // Stepping skips what Explorer hides (desktop.ini, Thumbs.db).
+        .filter(|e| {
+            use std::os::windows::fs::MetadataExt;
+            const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+            e.path() == current || e.metadata().is_ok_and(|m| m.file_attributes() & HIDDEN_OR_SYSTEM == 0)
+        })
         .map(|e| e.path())
         .collect();
     if files.len() < 2 {

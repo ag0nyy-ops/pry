@@ -8,6 +8,8 @@ use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, REC
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -216,6 +218,37 @@ pub fn now_filetime() -> u64 {
 /// Shows the main window and brings it forward. Called from the resident
 /// pipe thread: a hidden eframe window gets no frames, so it can't show
 /// itself.
+/// Set while there are unsaved edits, so signing out or restarting Windows
+/// waits instead of dropping them.
+static UNSAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "system" fn shutdown_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if msg == WM_QUERYENDSESSION && UNSAVED.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
+/// Call on the main window once, then `set_unsaved` as edits come and go.
+pub fn guard_shutdown(hwnd: isize) {
+    unsafe { SetWindowSubclass(hwnd as HWND, Some(shutdown_proc), 1, 0) };
+}
+
+pub fn set_unsaved(hwnd: isize, unsaved: bool) {
+    if UNSAVED.swap(unsaved, std::sync::atomic::Ordering::Relaxed) == unsaved {
+        return;
+    }
+    unsafe {
+        if unsaved {
+            // Windows shows this next to pry's name on its shutdown screen.
+            let why: Vec<u16> = "Unsaved changes in pry".encode_utf16().chain(Some(0)).collect();
+            ShutdownBlockReasonCreate(hwnd as HWND, why.as_ptr());
+        } else {
+            ShutdownBlockReasonDestroy(hwnd as HWND);
+        }
+    }
+}
+
 pub fn show_window(hwnd: isize) {
     let hwnd = hwnd as HWND;
     unsafe {
