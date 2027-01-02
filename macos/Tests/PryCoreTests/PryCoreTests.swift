@@ -351,3 +351,32 @@ final class ClipTests: XCTestCase {
         XCTAssertLessThanOrEqual(Clip.stem(for: URL(fileURLWithPath: "/v/\(String(repeating: "漢", count: 80)).mkv")).utf8.count, 185)
     }
 }
+
+final class SpeedPathTests: XCTestCase {
+    func testLineLimitEdges() {
+        func over(_ s: String) -> Bool { TextFile.hasLine(over: 4, in: Data(s.utf8)) }
+        XCTAssertFalse(over(""))
+        XCTAssertFalse(over("abcd"))
+        XCTAssertTrue(over("abcde"))
+        XCTAssertTrue(over("abcde\n"))
+        XCTAssertFalse(over("\n\n\n\n\n\n"))
+        XCTAssertFalse(over("abcd\nabcd"))
+        XCTAssertTrue(over("abcd\nabcde"))
+        XCTAssertEqual(TextFile.newline(of: "\na\r\n"), "\n")
+        XCTAssertEqual(TextFile.newline(of: ""), "\n")
+    }
+
+    func testNeighborIsInFinderOrderAndSkipsFolders() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("pry-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir.appendingPathComponent("f3"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        for n in ["f10", "f2", "f1", ".hidden"] { try Data().write(to: dir.appendingPathComponent(n)) }
+        func step(_ from: String, _ d: Int) -> String? { TextFile.neighbor(of: dir.appendingPathComponent(from), d)?.lastPathComponent }
+        XCTAssertEqual(step("f1", 1), "f2")
+        XCTAssertEqual(step("f2", 1), "f10")     // 2 before 10, and the folder f3 is not a file
+        XCTAssertEqual(step("f10", -1), "f2")
+        XCTAssertNil(step("f10", 1))
+        XCTAssertNil(step("f1", -1))
+    }
+}
