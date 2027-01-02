@@ -60,7 +60,12 @@ public struct Highlight: Sendable {
     public func spans(_ text: String) -> [(range: NSRange, shade: Shade)] {
         guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
         var out: [(range: NSRange, shade: Shade)] = []
-        re.enumerateMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length)) { m, _, _ in
+        // A run of unclosed comments or quotes makes the pattern rescan the rest from each one:
+        // minutes on 300 KB, on the main thread, with unsaved edits behind it.
+        // ponytail: stops shading there. A hand-written scanner if real files ever hit it.
+        let deadline = Date().addingTimeInterval(0.5)
+        re.enumerateMatches(in: text, options: .reportProgress, range: NSRange(location: 0, length: (text as NSString).length)) { m, _, stop in
+            if Date() > deadline { stop.pointee = true }
             guard let m else { return }
             for (i, shade) in shades.enumerated() where m.range(at: i + 1).location != NSNotFound {
                 out.append((m.range(at: i + 1), shade))

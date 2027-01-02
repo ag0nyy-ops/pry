@@ -15,6 +15,7 @@ final class PDFViewer: NSView, NSMenuItemValidation {
     init?(url: URL) {
         guard url.pathExtension.lowercased() == "pdf", let document = PDFDocument(url: url), !document.isLocked else { return nil }
         self.document = document
+        PDFForms.lock(document)
         super.init(frame: .zero)
         pdf.autoScales = true
         pdf.backgroundColor = .black
