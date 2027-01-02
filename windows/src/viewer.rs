@@ -14,9 +14,12 @@ use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Vec2};
+
+use crate::editor::{find_bar, Find};
 
 pub enum Source {
     /// The open file and its length when it was opened.
@@ -108,6 +111,84 @@ struct LineIndex {
     done: bool,
 }
 
+/// A match: its byte offset and length, its line and where that line starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hit {
+    at: usize,
+    len: usize,
+    line: u64,
+    line_start: usize,
+}
+
+/// A search on its own thread; dropping it stops it.
+struct Search {
+    rx: mpsc::Receiver<Option<Hit>>,
+    cancel: Arc<AtomicBool>,
+    query: String,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+const SEARCH_BLOCK: usize = 1 << 20;
+
+/// The first (`back`: last) match of `q` that starts in `lo..hi`.
+fn find_in(src: &Source, q: &[u8], mut lo: usize, mut hi: usize, back: bool, cancel: &AtomicBool) -> Option<usize> {
+    while lo < hi && !cancel.load(Ordering::Relaxed) {
+        let n = (hi - lo).min(SEARCH_BLOCK);
+        let from = if back { hi - n } else { lo };
+        // The overlap lets a match run past the block's last start.
+        let block = src.read(from, n + q.len() - 1);
+        let hit = if back { memchr::memmem::rfind(&block, q) } else { memchr::memmem::find(&block, q) };
+        if let Some(i) = hit {
+            return Some(from + i);
+        }
+        if back {
+            hi = from;
+        } else {
+            lo = from + n;
+        }
+    }
+    None
+}
+
+/// The match after `from` (`back`: starting before it), wrapping, as the
+/// editor does. The line is counted from the nearest checkpoint, so it is
+/// right even while the index is still being built.
+fn search(src: &Source, index: &Mutex<LineIndex>, q: &[u8], from: usize, back: bool, cancel: &AtomicBool) -> Option<Hit> {
+    let len = src.len();
+    let (first, second) = if back { ((0, from), (from, len)) } else { ((from, len), (0, from)) };
+    let at = find_in(src, q, first.0, first.1, back, cancel).or_else(|| find_in(src, q, second.0, second.1, back, cancel))?;
+    let (mut pos, mut line) = {
+        let ix = index.lock().unwrap();
+        let k = ix.checkpoints.partition_point(|&c| c <= at as u64) - 1;
+        (ix.checkpoints[k] as usize, k as u64 * STRIDE)
+    };
+    let mut line_start = pos;
+    while pos < at {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let block = src.read(pos, (at - pos).min(SEARCH_BLOCK));
+        if block.is_empty() {
+            return None;
+        }
+        for nl in memchr::memchr_iter(b'\n', &block) {
+            line += 1;
+            line_start = pos + nl + 1;
+        }
+        pos += block.len();
+    }
+    Some(Hit { at, len: q.len(), line, line_start })
+}
+
+fn decode(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).replace('\t', "    ")
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
     Text,
@@ -127,6 +208,13 @@ pub struct Viewer {
     pub zoom: f32,
     /// Bytes per hex row. Change it with [`Viewer::set_hex_width`].
     hex_width: usize,
+    /// Ctrl+F, in the text view.
+    find: Option<Find>,
+    searching: Option<Search>,
+    /// A match the line index hasn't reached yet.
+    found: Option<Hit>,
+    hit: Option<Hit>,
+    message: Option<String>,
 }
 
 const FONT_PX: f32 = 13.0;
@@ -149,7 +237,7 @@ impl Viewer {
                 .spawn(move || build_index(&src, &index, &stop, repaint))
                 .ok();
         }
-        Viewer { src, mode, index, stop, top: 0, scroll_px: 0.0, banner: None, zoom: 1.0, hex_width: 16 }
+        Viewer { src, mode, index, stop, top: 0, scroll_px: 0.0, banner: None, zoom: 1.0, hex_width: 16, find: None, searching: None, found: None, hit: None, message: None }
     }
 
     pub fn len(&self) -> usize {
@@ -177,6 +265,68 @@ impl Viewer {
         }
     }
 
+    /// Starts looking for the next (or previous) match, off the UI thread.
+    fn find_next(&mut self, back: bool, repaint: impl Fn() + Send + 'static) {
+        let Some(query) = self.find.as_ref().map(|f| f.query.clone()).filter(|q| !q.is_empty()) else { return };
+        let from = self.hit.map_or(0, |h| if back { h.at } else { h.at + h.len });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (src, index, stop, q) = (self.src.clone(), self.index.clone(), cancel.clone(), query.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(search(&src, &index, q.as_bytes(), from, back, &stop));
+            repaint();
+        });
+        self.searching = Some(Search { rx, cancel, query });
+        self.found = None;
+        self.message = None;
+    }
+
+    /// Takes a finished search and, once the index reaches it, shows it.
+    fn poll_search(&mut self, visible: u64) {
+        if let Some(s) = &self.searching {
+            if let Ok(res) = s.rx.try_recv() {
+                if res.is_none() {
+                    self.message = Some(format!("\"{}\" isn't in the file", s.query));
+                }
+                self.found = res;
+                self.searching = None;
+            }
+        }
+        let Some(h) = self.found else { return };
+        let ready = {
+            let ix = self.index.lock().unwrap();
+            ix.done || ix.lines > h.line
+        };
+        if ready {
+            if h.line < self.top || h.line >= self.top + visible {
+                self.top = h.line.saturating_sub(5.min(visible / 2));
+                self.scroll_px = 0.0;
+            }
+            self.hit = Some(h);
+            self.found = None;
+        }
+    }
+
+    /// The matched row cut into before, match and after. A match far along
+    /// a long line starts the row near it: the view has no sideways scroll.
+    fn hit_row(&self, h: Hit, cols: usize) -> (String, String, String) {
+        let end = h.at + h.len;
+        let mut from = h.line_start;
+        if end - from > cols / 2 {
+            from = from.max(h.at.saturating_sub(cols / 4));
+            while from < h.at && self.src.read(from, 1).first().is_some_and(|b| b & 0xC0 == 0x80) {
+                from += 1;
+            }
+        }
+        let mut before = decode(&self.src.read(from, h.at - from));
+        if from > h.line_start {
+            before.insert(0, '…');
+        }
+        let rest = self.src.read(end, MAX_LINE_BYTES);
+        let rest = rest.split(|&b| b == b'\n').next().unwrap_or_default();
+        (before, decode(&self.src.read(h.at, h.len)), decode(rest.strip_suffix(b"\r").unwrap_or(rest)))
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let font = FontId::monospace(FONT_PX * self.zoom);
         let row_h = ui.fonts_mut(|f| f.row_height(&font)).ceil() + 2.0;
@@ -191,17 +341,47 @@ impl Viewer {
             body.min.y += row_h + 8.0;
         }
 
+        if self.mode == Mode::Text {
+            let (open, f3, shift, esc) = ui.input_mut(|i| {
+                let open = i.consume_key(egui::Modifiers::COMMAND, egui::Key::F);
+                (open, i.key_pressed(egui::Key::F3), i.modifiers.shift, i.key_pressed(egui::Key::Escape))
+            });
+            if open {
+                self.find.get_or_insert_with(Find::new).focus();
+            }
+            if esc {
+                (self.find, self.searching, self.found, self.hit, self.message) = (None, None, None, None, None);
+            }
+            let (mut next, mut prev) = (f3 && !shift, f3 && shift);
+            if let Some(f) = &mut self.find {
+                let r = Rect::from_min_size(body.min, Vec2::new(body.width(), 28.0));
+                let (n, p, x) = find_bar(ui, r, f);
+                (next, prev) = (next || n, prev || p);
+                let status = if self.searching.is_some() || self.found.is_some() { Some("searching…") } else { self.message.as_deref() };
+                if let Some(s) = status {
+                    painter.text(Pos2::new(x + 12.0, r.center().y), egui::Align2::LEFT_CENTER, s, FontId::proportional(13.0), grey);
+                }
+                body.min.y += r.height();
+            }
+            if next || prev {
+                let c = ui.ctx().clone();
+                self.find_next(prev, move || c.request_repaint());
+            }
+        }
+
         let bar_w = 8.0;
         let rows_rect = Rect::from_min_max(body.min, Pos2::new(body.max.x - bar_w - 4.0, body.max.y));
         let bar = Rect::from_min_max(Pos2::new(body.max.x - bar_w, body.min.y), body.max);
         let visible = ((rows_rect.height() / row_h).floor() as u64).max(1);
+        self.poll_search(visible);
         let total = self.total_rows();
         let max_top = total.saturating_sub(visible);
 
-        // Input: wheel, keys, scrollbar drag.
+        // Input: wheel, keys, scrollbar drag. A text field keeps its keys.
+        let typing = ui.ctx().text_edit_focused();
         let resp = ui.interact(rect, ui.scope_id().with("viewer"), Sense::click_and_drag());
         let (wheel, keys) = ui.input(|i| {
-            let k = |key| i.key_pressed(key);
+            let k = |key| !typing && i.key_pressed(key);
             (
                 i.smooth_scroll_delta.y,
                 (
@@ -263,7 +443,17 @@ impl Viewer {
             if let Some(n) = num {
                 painter.text(Pos2::new(rows_rect.min.x, y), egui::Align2::LEFT_TOP, n, font.clone(), grey);
             }
-            painter.text(Pos2::new(rows_rect.min.x + gutter, y), egui::Align2::LEFT_TOP, text, font.clone(), fg);
+            let x = rows_rect.min.x + gutter;
+            let mut text = text;
+            if let Some(h) = self.hit.filter(|h| h.line == self.top + i as u64) {
+                let cols = ((rows_rect.max.x - x) / ui.fonts_mut(|f| f.glyph_width(&font, '0'))).max(8.0) as usize;
+                let (before, found, after) = self.hit_row(h, cols);
+                let width = |s: &str| painter.layout_no_wrap(s.to_string(), font.clone(), fg).size().x;
+                let mark = Rect::from_min_size(Pos2::new(x + width(&before), y), Vec2::new(width(&found), row_h));
+                painter.rect_filled(mark, 0.0, Color32::from_gray(80));
+                text = before + &found + &after;
+            }
+            painter.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, text, font.clone(), fg);
         }
     }
 
@@ -439,6 +629,39 @@ mod tests {
         let got: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
         assert_eq!(got, ["line 1500", "line 1501", "line 1502"]);
         assert_eq!(rows[0].0.as_deref(), Some("1501"));
+    }
+
+    #[test]
+    fn find_wraps_both_ways_and_across_blocks() {
+        // "needle" straddles the first block's end, and again on the last line.
+        let text = format!("{}needle\nx\n\tneedle", "a".repeat(SEARCH_BLOCK - 3));
+        let v = viewer(&text);
+        let go = |q: &str, from, back| search(&v.src, &v.index, q.as_bytes(), from, back, &AtomicBool::new(false));
+        let first = go("needle", 0, false).unwrap();
+        assert_eq!((first.at, first.line, first.line_start), (SEARCH_BLOCK - 3, 0, 0));
+        let second = go("needle", first.at + first.len, false).unwrap();
+        assert_eq!((second.line, second.at - second.line_start), (2, 1));
+        assert_eq!(go("needle", second.at + second.len, false), Some(first));
+        assert_eq!(go("needle", second.at, true), Some(first));
+        assert_eq!(go("needle", first.at, true), Some(second));
+        assert_eq!(go("absent", 0, false), None);
+        assert_eq!(v.hit_row(first, 80).1, "needle");
+        assert!(v.hit_row(first, 80).0.starts_with('…'));
+        assert_eq!(v.hit_row(second, 80), ("    ".into(), "needle".into(), String::new()));
+    }
+
+    #[test]
+    fn find_runs_off_the_ui_thread_and_scrolls_to_the_match() {
+        let mut v = viewer(&format!("{}needle\n", "x\n".repeat(1000)));
+        v.find = Some(Find::new());
+        v.find.as_mut().unwrap().query = "needle".into();
+        v.find_next(false, || {});
+        while v.searching.is_some() {
+            v.poll_search(20);
+            std::thread::yield_now();
+        }
+        assert_eq!(v.hit.map(|h| h.line), Some(1000));
+        assert!(v.top <= 1000 && 1000 < v.top + 20, "top {}", v.top);
     }
 
     #[test]

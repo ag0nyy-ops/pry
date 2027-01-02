@@ -680,12 +680,23 @@ pub struct View {
     top: usize,
     scroll_px: f32,
     pub selected: Option<usize>,
+    /// Ctrl+F: the name filter being typed.
+    filter: Option<String>,
+    /// The entries that pass it, as indexes; redone only when it changes.
+    shown: Vec<usize>,
+}
+
+/// Entries whose name contains `q`, ignoring case.
+fn matching(entries: &[Entry], q: &str) -> Vec<usize> {
+    let q = q.to_lowercase();
+    (0..entries.len()).filter(|&i| q.is_empty() || entries[i].name.replace('\\', "/").to_lowercase().contains(&q)).collect()
 }
 
 impl View {
     pub fn new(format: Format, entries: Vec<Entry>) -> View {
         let encrypted = entries.iter().any(|e| e.encrypted);
-        View { format, entries, encrypted, top: 0, scroll_px: 0.0, selected: None }
+        let shown = matching(&entries, "");
+        View { format, entries, encrypted, top: 0, scroll_px: 0.0, selected: None, filter: None, shown }
     }
 
     pub fn total_size(&self) -> u64 {
@@ -705,13 +716,35 @@ impl View {
             head.push_str(" · encrypted");
         }
         painter.text(body.left_top(), egui::Align2::LEFT_TOP, head, FontId::proportional(14.0), Color32::from_gray(230));
-        let list = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + row_h + 8.0), body.max);
+        // Keys go to a text field (password, filter) while it's focused.
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        let mut top_y = body.min.y + row_h + 8.0;
+        let (find, esc) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::F), i.key_pressed(egui::Key::Escape)));
+        if find {
+            self.filter.get_or_insert_default();
+        }
+        if esc && self.filter.take().is_some() {
+            self.shown = matching(&self.entries, "");
+        }
+        if let Some(q) = &mut self.filter {
+            painter.text(Pos2::new(body.min.x, top_y + 10.0), egui::Align2::LEFT_CENTER, "find", FontId::proportional(13.0), Color32::from_gray(150));
+            let field = Rect::from_min_size(Pos2::new(body.min.x + 40.0, top_y), Vec2::new(220.0, 20.0));
+            let r = ui.put(field, egui::TextEdit::singleline(q));
+            if find {
+                r.request_focus();
+            }
+            if r.changed() {
+                self.shown = matching(&self.entries, q);
+                // Nothing hidden stays selected.
+                (self.selected, self.top) = (None, 0);
+            }
+            top_y += 28.0;
+        }
+        let list = Rect::from_min_max(Pos2::new(body.min.x, top_y), body.max);
         let visible = ((list.height() / row_h).floor() as usize).max(1);
-        let max_top = self.entries.len().saturating_sub(visible);
+        let max_top = self.shown.len().saturating_sub(visible);
 
         let resp = ui.interact(list, ui.scope_id().with("archive"), Sense::click());
-        // Keys go to the password field while it's focused.
-        let typing = ui.ctx().memory(|m| m.focused().is_some());
         let (wheel, down, up, pgdn, pgup, enter) = ui.input(|i| {
             (
                 i.smooth_scroll_delta.y,
@@ -729,13 +762,13 @@ impl View {
         let whole = (self.scroll_px / row_h).trunc();
         let mut top = self.top as i64 + whole as i64;
         self.scroll_px -= whole * row_h;
-        let n = self.entries.len();
+        let n = self.shown.len();
         if n > 0 {
-            let mut sel = self.selected.map(|s| s as i64).unwrap_or(-1);
-            sel += down as i64 - up as i64 + (pgdn as i64 - pgup as i64) * visible as i64;
             if down || up || pgdn || pgup {
+                let mut sel = self.selected.and_then(|s| self.shown.iter().position(|&i| i == s)).map_or(-1, |s| s as i64);
+                sel += down as i64 - up as i64 + (pgdn as i64 - pgup as i64) * visible as i64;
                 let s = sel.clamp(0, n as i64 - 1);
-                self.selected = Some(s as usize);
+                self.selected = Some(self.shown[s as usize]);
                 if s < top {
                     top = s;
                 }
@@ -748,8 +781,7 @@ impl View {
 
         let mut open = None;
         if let Some(p) = resp.interact_pointer_pos() {
-            let i = self.top + ((p.y - list.min.y) / row_h) as usize;
-            if i < n {
+            if let Some(&i) = self.shown.get(self.top + ((p.y - list.min.y) / row_h) as usize) {
                 self.selected = Some(i);
                 if resp.double_clicked() && !self.entries[i].dir {
                     open = Some(self.entries[i].name.clone());
@@ -764,7 +796,7 @@ impl View {
 
         let size_w = ui.fonts_mut(|f| f.glyph_width(&font, '0')) * 10.0;
         let painter = ui.painter_at(list);
-        for (row, i) in (self.top..n.min(self.top + visible)).enumerate() {
+        for (row, &i) in self.shown.iter().skip(self.top).take(visible).enumerate() {
             let e = &self.entries[i];
             let y = list.min.y + row as f32 * row_h;
             if self.selected == Some(i) {
@@ -1283,6 +1315,15 @@ mod tests {
         let (back, _) = run_extract(&archive, Format::SevenZ, Some("hunter2")).unwrap();
         assert_eq!(std::fs::read(back.join("folder").join("a.txt")).unwrap(), b"alpha");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_name_filter_ignores_case_and_slash_direction() {
+        let e = |name: &str| Entry { name: name.into(), size: 0, packed: None, dir: false, link: false, encrypted: false };
+        let all = [e("Docs\\ReadMe.md"), e("src/main.rs")];
+        assert_eq!(matching(&all, ""), [0, 1]);
+        assert_eq!(matching(&all, "docs/readme"), [0]);
+        assert!(matching(&all, "zip").is_empty());
     }
 
     #[test]
