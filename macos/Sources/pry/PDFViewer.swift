@@ -8,7 +8,9 @@ final class PDFViewer: NSView, NSMenuItemValidation {
     private let pdf = PDFView()
     private let document: PDFDocument
     private var findBar: FindBar?
-    private var hits: [PDFSelection] = []
+    /// A common letter in a long PDF is hundreds of thousands of hits: too many to highlight.
+    static let maxHits = 1000
+    private(set) var hits: [PDFSelection] = []
     private var current = 0
 
     /// Nil for anything PDFKit can't show straight away, including a locked PDF.
@@ -61,7 +63,7 @@ final class PDFViewer: NSView, NSMenuItemValidation {
     private func openFind() {
         if findBar == nil {
             let bar = FindBar()
-            bar.onChange = { [weak self] in self?.search() }
+            bar.onChange = { [weak self] in self?.search(self?.findBar?.query ?? "") }
             bar.onStep = { [weak self] in self?.step(backward: $0) }
             bar.onClose = { [weak self] in self?.closeFind() }
             findBar = bar
@@ -88,18 +90,19 @@ final class PDFViewer: NSView, NSMenuItemValidation {
         window?.makeFirstResponder(pdf)
     }
 
-    private func search() {
+    func search(_ query: String) {
         clear()
-        guard let query = findBar?.query, !query.isEmpty else { return }
+        guard !query.isEmpty else { return }
         findBar?.status = "searching…"
         document.beginFindString(query, withOptions: .caseInsensitive)
     }
 
     @objc private func found(_ n: Notification) {
-        guard let hit = n.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection else { return }
+        guard hits.count < Self.maxHits, let hit = n.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection else { return }
         hit.color = .systemYellow
         hits.append(hit)
         if hits.count == 1 { show() }
+        if hits.count == Self.maxHits { document.cancelFindString() }   // which reports the end
     }
 
     @objc private func ended() {
@@ -117,6 +120,6 @@ final class PDFViewer: NSView, NSMenuItemValidation {
         let hit = hits[current]
         pdf.setCurrentSelection(hit, animate: false)
         pdf.go(to: hit)
-        findBar?.status = "\(current + 1) of \(hits.count)"
+        findBar?.status = "\(current + 1) of \(hits.count)\(hits.count == Self.maxHits ? "+" : "")"
     }
 }

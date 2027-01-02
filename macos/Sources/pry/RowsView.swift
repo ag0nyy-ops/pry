@@ -314,19 +314,17 @@ final class RowsView: NSView, NSMenuItemValidation {
             findBar?.status = ""
             return
         }
-        let gen = searches, query = bar.query, url = url, size = data.count
+        let gen = searches, query = bar.query, url = url
         // From the last hit, or else from the top of the view.
         let row = match?.row ?? Int(top)
         let column = match?.range.location ?? (backward ? Int.max : -1)
         bar.status = "searching…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let hit = lines.find(query, row: row, column: column, backward: backward) {
-                // Stop when overtaken, or when reading on would run past a file since cut short.
-                if DispatchQueue.main.sync(execute: { self?.searches != gen }) { return true }
-                let now = (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-                return (now ?? 0) < size
+            let hit = lines.find(query, row: row, column: column, backward: backward, reading: url) {
+                DispatchQueue.main.sync { self?.searches != gen }   // overtaken
             }
             DispatchQueue.main.async {
+                self?.checkSize()   // a file cut short meanwhile is mapped again, which drops this hit
                 guard let self, gen == self.searches else { return }
                 self.match = hit
                 self.findBar?.status = hit != nil ? "" : lines.isComplete ? "not found" : "not found yet"
@@ -340,7 +338,7 @@ final class RowsView: NSView, NSMenuItemValidation {
         let s = shown(row: m.row)
         contentChars = max(contentChars, s.count)
         top = Double(m.row) - visibleRows / 2
-        let x = CGFloat((s as NSString).substring(to: m.range.location).count) * charW
+        let x = CGFloat((s as NSString).substring(to: min(m.range.location, (s as NSString).length)).count) * charW
         if x < left || x + CGFloat(m.range.length) * charW > left + bounds.width { left = x - bounds.width / 3 }
         clampAndRefresh()
     }

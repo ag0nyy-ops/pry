@@ -106,6 +106,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Every alert goes through here, so that nothing asks on top of a question already up.
+enum Ask {
+    private(set) static var isUp = false
+    static var answer: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }   // tests answer here
+
+    @discardableResult
+    static func run(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        let was = isUp
+        isUp = true
+        defer { isUp = was }
+        return answer(alert)
+    }
+}
+
 /// Asks about unsaved edits, or a clip still saving, before the window closes.
 final class CloseGuard: NSObject, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool { Viewer.shared.confirmLeave() }
@@ -189,6 +203,8 @@ final class Viewer: ObservableObject {
 
     /// Before anything that would drop unsaved edits or a clip being saved. True means go ahead.
     func confirmLeave() -> Bool {
+        // A second request while a question is up is dropped, not asked on top of the first.
+        guard !Ask.isUp else { return false }
         guard editor?.confirmLeave() ?? true else { return false }
         guard let media, media.savingClip else { return true }
         let alert = NSAlert()
@@ -196,13 +212,14 @@ final class Viewer: ObservableObject {
         alert.addButton(withTitle: "Keep Saving")
         alert.addButton(withTitle: "Discard Clip")
         // It may also finish while the question is up.
-        if alert.runModal() == .alertSecondButtonReturn { media.cancelClip() }
+        if Ask.run(alert) == .alertSecondButtonReturn { media.cancelClip() }
         return !media.savingClip
     }
 
     func open(_ url: URL) {
         guard confirmLeave() else { return }
         editor?.lockForLeaving()
+        media?.lockForLeaving()
         generation += 1
         let gen = generation
         self.url = url
@@ -246,7 +263,7 @@ final class Viewer: ObservableObject {
                 case .audio, .video:
                     Bench.watchAudio()
                     guard let engine else { return self.showError("The media engine is missing from this build.", url: url) }
-                    self.host.onError = { if gen == self.generation { self.showError("Can't play this file.", url: url) } }
+                    self.host.onError = { self.playbackFailed(url, generation: gen) }
                     self.show(engine.make(url: url, audio: kind == .audio, host: self.host))
                 case .text:
                     if let file { self.showEditor(url, file.text, file.encoding, file.disk) }
@@ -261,6 +278,16 @@ final class Viewer: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Replacing the player would cut off a clip it is saving, so the error waits for it.
+    func playbackFailed(_ url: URL, generation gen: Int? = nil) {
+        let gen = gen ?? generation
+        guard gen == generation else { return }
+        guard media?.savingClip != true else {
+            return DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.playbackFailed(url, generation: gen) }
+        }
+        showError("Can't play this file.", url: url)
     }
 
     func showError(_ message: String, url: URL?) {
@@ -325,7 +352,7 @@ final class Viewer: ObservableObject {
         return parts.joined(separator: ", ")
     }
 
-    private func show(_ v: NSView) {
+    func show(_ v: NSView) {
         media?.stop()
         (shown as? QLPreviewView)?.close()
         shown?.removeFromSuperview()
