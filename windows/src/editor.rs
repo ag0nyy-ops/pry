@@ -136,6 +136,20 @@ pub struct Shade {
 
 const PLAIN: Shade = Shade { grey: 205, italic: false };
 
+/// The shade of every byte in `line`; later spans win. Painted once, so
+/// drawing doesn't search every span for every character.
+fn paint(spans: &[(usize, usize, Shade)], line: Range<usize>) -> Vec<Shade> {
+    let mut out = vec![PLAIN; line.len()];
+    for &(a, b, s) in spans {
+        let a = a.max(line.start);
+        let b = b.min(line.end);
+        if a < b {
+            out[a - line.start..b - line.start].fill(s);
+        }
+    }
+    out
+}
+
 /// Grey levels for highlight capture names (STYLE.md: black and white only).
 pub fn shade_for(capture: &str) -> Shade {
     let head = capture.split('.').next().unwrap_or("");
@@ -976,8 +990,8 @@ impl Editor {
         let start_byte = self.rope.line_to_byte(self.top);
         let end_byte = self.rope.line_to_byte(last);
         // Only the drawn part of each line: a minified file is one long line.
-        let spans: Vec<_> = (self.top..last)
-            .flat_map(|l| {
+        let spans: Vec<Vec<_>> = (self.top..last)
+            .map(|l| {
                 let a = self.rope.line_to_char(l);
                 let b = a + self.line_len(l).min(MAX_LINE_CHARS);
                 self.spans(self.rope.char_to_byte(a)..self.rope.char_to_byte(b))
@@ -1006,6 +1020,8 @@ impl Editor {
             let mut job = LayoutJob::default();
             let mut disp = 0usize;
             let mut byte = line_byte;
+            let drawn = self.rope.char_to_byte(line_char + n.min(MAX_LINE_CHARS));
+            let shades = paint(&spans[row], line_byte..drawn);
             let mut run = String::new();
             let mut run_fmt: Option<(Shade, bool)> = None;
             let fmt = |sh: Shade, err: bool| TextFormat {
@@ -1017,7 +1033,7 @@ impl Editor {
             };
             for ch in self.rope.line(l).chars().take(n.min(MAX_LINE_CHARS)) {
                 let w = if ch == '\t' { TAB - disp % TAB } else { 1 };
-                let sh = spans.iter().rev().find(|(a, b, _)| *a <= byte && byte < *b).map(|s| s.2).unwrap_or(PLAIN);
+                let sh = shades[byte - line_byte];
                 let err = errors.iter().any(|r| r.start <= byte && byte < r.end);
                 if disp + w > self.left_cols && disp < self.left_cols + cols_visible + 1 {
                     if run_fmt != Some((sh, err)) {
@@ -1246,6 +1262,13 @@ mod tests {
             assert_eq!(e.word_bound(len + 1, -1), e.word_bound(len, -1));
             assert_eq!(e.word_bound(len + 1, 1), len);
         }
+    }
+
+    #[test]
+    fn painted_shades_clip_to_the_line_and_later_spans_win() {
+        let (a, b) = (Shade { grey: 1, italic: false }, Shade { grey: 2, italic: true });
+        let got = paint(&[(0, 14, a), (12, 13, b), (20, 30, b)], 10..16);
+        assert_eq!(got, [a, a, b, a, PLAIN, PLAIN]);
     }
 
     #[test]
