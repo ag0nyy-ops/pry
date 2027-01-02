@@ -217,6 +217,8 @@ struct Syntax {
     errors: Vec<Range<usize>>,
     /// The first parse runs on a worker for big files.
     pending: Option<Receiver<Option<Tree>>>,
+    /// Edits made while it runs, applied to its tree when it arrives.
+    queued: Vec<InputEdit>,
     stale: bool,
 }
 
@@ -235,7 +237,7 @@ impl Syntax {
                 let _ = tx.send(tree);
             })
             .ok()?;
-        Some(Syntax { lang, parser, tree: None, query, shades, errors: Vec::new(), pending: Some(rx), stale: false })
+        Some(Syntax { lang, parser, tree: None, query, shades, errors: Vec::new(), pending: Some(rx), queued: Vec::new(), stale: false })
     }
 
     fn collect_errors(&mut self) {
@@ -451,8 +453,11 @@ impl Editor {
         let new_end_byte = start_byte + inserted.len();
         let new_end_position = point(&self.rope, new_end_byte);
         if let Some(s) = &mut self.syntax {
+            let edit = InputEdit { start_byte, old_end_byte, new_end_byte, start_position, old_end_position, new_end_position };
             if let Some(t) = &mut s.tree {
-                t.edit(&InputEdit { start_byte, old_end_byte, new_end_byte, start_position, old_end_position, new_end_position });
+                t.edit(&edit);
+            } else if s.pending.is_some() {
+                s.queued.push(edit);
             }
             s.stale = true;
         }
@@ -484,9 +489,12 @@ impl Editor {
                 Ok(tree) => {
                     s.tree = tree;
                     s.pending = None;
-                    // Edits made while the first parse ran need a fresh parse.
-                    if s.stale {
-                        s.tree = None;
+                    // Catch the tree up, so the reparse below is incremental:
+                    // a full parse of a big file here would freeze the window.
+                    for e in s.queued.drain(..) {
+                        if let Some(t) = &mut s.tree {
+                            t.edit(&e);
+                        }
                     }
                     s.collect_errors();
                 }
@@ -977,7 +985,7 @@ impl Editor {
         let end_byte = self.rope.line_to_byte(last);
         // Only the drawn part of each line: a minified file is one long line.
         let spans: Vec<_> = (self.top..last)
-            .flat_map(|l| {
+            .map(|l| {
                 let a = self.rope.line_to_char(l);
                 let b = a + self.line_len(l).min(MAX_LINE_CHARS);
                 self.spans(self.rope.char_to_byte(a)..self.rope.char_to_byte(b))
@@ -992,6 +1000,8 @@ impl Editor {
             let line_byte = self.rope.line_to_byte(l);
             let line_char = self.rope.line_to_char(l);
             let n = self.line_len(l);
+            let drawn_end = self.rope.char_to_byte(line_char + n.min(MAX_LINE_CHARS));
+            let shades = line_shades(line_byte..drawn_end, &spans[row], &errors);
             // Selection highlight.
             if let Some(s) = &sel {
                 let (a, b) = (s.start.max(line_char), s.end.min(line_char + n + 1));
@@ -1017,8 +1027,7 @@ impl Editor {
             };
             for ch in self.rope.line(l).chars().take(n.min(MAX_LINE_CHARS)) {
                 let w = if ch == '\t' { TAB - disp % TAB } else { 1 };
-                let sh = spans.iter().rev().find(|(a, b, _)| *a <= byte && byte < *b).map(|s| s.2).unwrap_or(PLAIN);
-                let err = errors.iter().any(|r| r.start <= byte && byte < r.end);
+                let (sh, err) = shades[byte - line_byte];
                 if disp + w > self.left_cols && disp < self.left_cols + cols_visible + 1 {
                     if run_fmt != Some((sh, err)) {
                         if let Some((s, e)) = run_fmt {
@@ -1198,6 +1207,24 @@ impl Editor {
     }
 }
 
+/// Each byte of a line: its shade, later spans over earlier ones, and whether
+/// it is in an error. Filled once per span: searching every span for every
+/// character froze the window on screens of long minified lines.
+fn line_shades(line: Range<usize>, spans: &[(usize, usize, Shade)], errors: &[Range<usize>]) -> Vec<(Shade, bool)> {
+    let mut out = vec![(PLAIN, false); line.len()];
+    let clip = |a: usize, b: usize| {
+        let a = a.clamp(line.start, line.end);
+        a - line.start..b.clamp(a, line.end) - line.start
+    };
+    for &(a, b, sh) in spans {
+        out[clip(a, b)].iter_mut().for_each(|c| c.0 = sh);
+    }
+    for r in errors {
+        out[clip(r.start, r.end)].iter_mut().for_each(|c| c.1 = true);
+    }
+    out
+}
+
 /// The temp file's name. A dotfile keeps its own name in front, so a
 /// leftover `.env.pry-1.tmp` still matches a `.env*` ignore rule.
 type Stamp = (u64, std::time::SystemTime);
@@ -1255,6 +1282,26 @@ mod tests {
         // The first line's own range is 0..0, which tree-sitter reads as "to the end".
         assert!(e.spans(0..0).is_empty());
         assert!(!e.spans(1..e.rope.len_bytes()).is_empty());
+    }
+
+    #[test]
+    fn line_shades_clip_and_let_later_spans_win() {
+        let (a, b) = (shade_for("string"), shade_for("keyword"));
+        let got = line_shades(10..14, &[(0, 99, a), (11, 12, b), (20, 30, b)], &[13..40]);
+        assert_eq!(got, vec![(a, false), (b, false), (a, false), (a, true)]);
+    }
+
+    #[test]
+    fn typing_during_the_first_parse_keeps_its_tree() {
+        let mut e = ed("fn main() {}\n", Some(Lang::Rust));
+        e.replace(0..0, "// hi\n", false);
+        assert_eq!(e.syntax.as_ref().unwrap().queued.len(), 1);
+        wait_parse(&mut e);
+        let s = e.syntax.as_ref().unwrap();
+        let mut fresh = ed(&e.text(), Some(Lang::Rust));
+        wait_parse(&mut fresh);
+        let sexp = |s: &Syntax| s.tree.as_ref().unwrap().root_node().to_sexp();
+        assert_eq!(sexp(s), sexp(fresh.syntax.as_ref().unwrap()));
     }
 
     #[test]
