@@ -5,7 +5,7 @@ import PryCore
 /// Text or hex view over a memory-mapped file. Draws only the visible rows straight
 /// from the mapping, so a 4 GB file opens without being read into memory.
 /// (NSTableView keeps ~25 bytes per row: 1.6 GB of memory for a 1 GB hex dump.)
-final class RowsView: NSView {
+final class RowsView: NSView, NSMenuItemValidation {
     private var data = Data()
     private let url: URL
     private var loads = 0          // a reload makes the one before it stale
@@ -19,6 +19,9 @@ final class RowsView: NSView {
     private var hexWidth: Int
     private var anchor: Int?, cursor: Int?   // row selection
     private let scroller = NSScroller()
+    private var findBar: FindBar?
+    private var match: LineIndex.Match?
+    private var searches = 0       // a newer search makes the one before it stale
 
     static let fontSize: CGFloat = 12
     private var attrs: [NSAttributedString.Key: Any] = [:]
@@ -85,6 +88,8 @@ final class RowsView: NSView {
         guard let size, size < data.count else { return }
         data = Data()
         lines = nil
+        match = nil
+        searches += 1
         rowCount = 0
         top = 0
         anchor = nil; cursor = nil
@@ -138,6 +143,7 @@ final class RowsView: NSView {
     }
 
     private func text(row: Int) -> String { lines?.line(row) ?? Hex.row(row, in: data, width: hexWidth) }
+    private func shown(row: Int) -> String { lines?.shown(row) ?? Hex.row(row, in: data, width: hexWidth) }
 
     // MARK: geometry
 
@@ -157,6 +163,7 @@ final class RowsView: NSView {
         super.layout()
         let w = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay)
         scroller.frame = NSRect(x: bounds.width - w, y: 0, width: w, height: bounds.height)
+        findBar?.place(in: bounds)
         clampAndRefresh()
     }
 
@@ -178,12 +185,24 @@ final class RowsView: NSView {
                 NSColor(white: 0.25, alpha: 1).setFill()
                 NSRect(x: 0, y: y, width: bounds.width, height: rowH).fill()
             }
-            let s = Self.expandTabs(text(row: row))   // so columns and skipping agree
+            let s = shown(row: row)   // tabs expanded, so columns and skipping agree
             let count = s.count
             widest = max(widest, count)
             guard count > skip else { continue }
             let visible = String(s.dropFirst(skip).prefix(maxChars))
-            (visible as NSString).draw(at: NSPoint(x: pad - left + CGFloat(skip) * charW, y: y + 1), withAttributes: attrs)
+            let at = NSPoint(x: pad - left + CGFloat(skip) * charW, y: y + 1)
+            guard let query = findBar?.query, !query.isEmpty else {
+                (visible as NSString).draw(at: at, withAttributes: attrs)
+                continue
+            }
+            let marked = NSMutableAttributedString(string: visible, attributes: attrs)
+            let start = s.prefix(skip).utf16.count
+            for hit in LineIndex.matches(of: query, in: visible) {
+                let current = match == LineIndex.Match(row: row, range: NSRange(location: start + hit.location, length: hit.length))
+                marked.addAttributes(current ? [.backgroundColor: NSColor.systemYellow, .foregroundColor: NSColor.black]
+                                             : [.backgroundColor: NSColor(white: 0.4, alpha: 1)], range: hit)
+            }
+            marked.draw(at: at)
         }
         // A wider line further down the file: let the view scroll that far.
         if widest > contentChars {
@@ -194,22 +213,6 @@ final class RowsView: NSView {
                 self.clampAndRefresh()
             }
         }
-    }
-
-    private static func expandTabs(_ s: String) -> String {
-        guard s.utf8.contains(9) else { return s }
-        var out = "", column = 0
-        for c in s {
-            if c == "\t" {
-                let n = 8 - column % 8
-                out += String(repeating: " ", count: n)
-                column += n
-            } else {
-                out.append(c)
-                column += 1
-            }
-        }
-        return out
     }
 
     // MARK: scrolling
@@ -242,6 +245,7 @@ final class RowsView: NSView {
         case 119: top = maxTop      // end
         case 123: left -= charW * 8 // left
         case 124: left += charW * 8 // right
+        case 53 where findBar != nil: return closeFind()   // escape
         default: return super.keyDown(with: e)
         }
         clampAndRefresh()
@@ -254,6 +258,91 @@ final class RowsView: NSView {
             return true
         }
         return super.performKeyEquivalent(with: e)
+    }
+
+    // MARK: find. The Edit menu's Find items arrive here; hex dumps have none.
+
+    override func performTextFinderAction(_ sender: Any?) { find(sender) }
+    @objc func performFindPanelAction(_ sender: Any?) { find(sender) }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(performTextFinderAction(_:)) || item.action == #selector(performFindPanelAction(_:)) { return !hex }
+        return true
+    }
+
+    private func find(_ sender: Any?) {
+        guard !hex, let tag = (sender as? NSValidatedUserInterfaceItem)?.tag else { return }
+        switch NSTextFinder.Action(rawValue: tag) {
+        case .showFindInterface: openFind()
+        case .nextMatch: if findBar == nil { openFind() } else { findNext(backward: false) }
+        case .previousMatch: if findBar == nil { openFind() } else { findNext(backward: true) }
+        case .hideFindInterface: closeFind()
+        default: break
+        }
+    }
+
+    private func openFind() {
+        if findBar == nil {
+            let bar = FindBar()
+            bar.onChange = { [weak self] in
+                self?.match = nil
+                self?.findNext(backward: false)
+            }
+            bar.onStep = { [weak self] in self?.findNext(backward: $0) }
+            bar.onClose = { [weak self] in self?.closeFind() }
+            findBar = bar
+            addSubview(bar)
+            bar.place(in: bounds)
+        }
+        findBar?.focus()
+    }
+
+    private func closeFind() {
+        searches += 1
+        findBar?.removeFromSuperview()
+        findBar = nil
+        match = nil
+        window?.makeFirstResponder(self)
+        needsDisplay = true
+    }
+
+    /// Searches off the main thread: a large file takes a while to go through.
+    private func findNext(backward: Bool) {
+        searches += 1
+        needsDisplay = true
+        guard let bar = findBar, let lines, !bar.query.isEmpty else {
+            findBar?.status = ""
+            return
+        }
+        let gen = searches, query = bar.query, url = url, size = data.count
+        // From the last hit, or else from the top of the view.
+        let row = match?.row ?? Int(top)
+        let column = match?.range.location ?? (backward ? Int.max : -1)
+        bar.status = "searching…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let hit = lines.find(query, row: row, column: column, backward: backward) {
+                // Stop when overtaken, or when reading on would run past a file since cut short.
+                if DispatchQueue.main.sync(execute: { self?.searches != gen }) { return true }
+                let now = (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                return (now ?? 0) < size
+            }
+            DispatchQueue.main.async {
+                guard let self, gen == self.searches else { return }
+                self.match = hit
+                self.findBar?.status = hit != nil ? "" : lines.isComplete ? "not found" : "not found yet"
+                if let hit { self.reveal(hit) }
+                self.needsDisplay = true
+            }
+        }
+    }
+
+    private func reveal(_ m: LineIndex.Match) {
+        let s = shown(row: m.row)
+        contentChars = max(contentChars, s.count)
+        top = Double(m.row) - visibleRows / 2
+        let x = CGFloat((s as NSString).substring(to: m.range.location).count) * charW
+        if x < left || x + CGFloat(m.range.length) * charW > left + bounds.width { left = x - bounds.width / 3 }
+        clampAndRefresh()
     }
 
     // MARK: selection and copy

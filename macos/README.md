@@ -17,7 +17,8 @@ Any file opens. Audio and video get a player with a scrubber and a chop tool ([d
 | ↑ / ↓ | volume |
 | ⌘L | loop |
 | I / O, ⌘⇧S | mark a clip's start and end, save it |
-| ⌘⇧E, ⌘S, ⌘F | edit a text file, save it, find |
+| ⌘⇧E, ⌘S | edit a text file, save it |
+| ⌘F, ⌘G / ⌘⇧G, Escape | find in text and PDFs, next / previous, close |
 | [ / ] / Delete | slower / faster / back to 1x |
 | ⌘+ (or ⌘=) / ⌘- / ⌘0 | zoom text and hex in / out / back to 100% |
 | ⌘] / ⌘[ | next / previous file in the folder |

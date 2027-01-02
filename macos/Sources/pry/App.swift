@@ -58,7 +58,7 @@ struct PryApp: App {
                   }
                   .disabled(viewer.rows == nil && viewer.editor == nil)
                 }
-                // Find and replace in the editor.
+                // Find: the editor's own bar, and FindBar in the text and PDF views.
                 TextEditingCommands()
             }
     }
@@ -253,7 +253,10 @@ final class Viewer: ObservableObject {
                     else if longLines { self.showBanner("Lines too long to edit, shown read-only.", url: url, hex: false) }
                     else { self.show(self.makeRows(url: url, hex: asHex)) }
                 case .binary:
-                    if Self.quickLookable(url) { self.showPreview(url) }
+                    if let pdf = PDFViewer(url: url) {
+                        self.show(pdf)
+                        DispatchQueue.main.async { Bench.mark("rows_ms"); Bench.finish() }
+                    } else if Self.quickLookable(url) { self.showPreview(url) }
                     else { self.showBanner("Unknown file type, shown as hex. \(Self.fileInfo(url))", url: url) }
                 }
             }
