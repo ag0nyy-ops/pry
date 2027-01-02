@@ -117,7 +117,12 @@ public enum TextFile {
 
     /// A dotfile keeps its own name in front, so a leftover `.env.pry-1.tmp` still matches `.env*`.
     static func temporaryName(_ name: String) -> String {
-        "\(name.hasPrefix(".") ? "" : ".")\(name).pry-\(ProcessInfo.processInfo.processIdentifier).tmp"
+        let dot = name.hasPrefix(".") ? "" : "."
+        let end = ".pry-\(ProcessInfo.processInfo.processIdentifier).tmp"
+        var short = name
+        // A file name has 255 bytes: a long one must still be saveable.
+        while short.utf8.count > 255 - dot.utf8.count - end.utf8.count { short.removeLast() }
+        return dot + short + end
     }
 
     /// A file's bytes' size, through symlinks. An unknown size counts as too big to edit.

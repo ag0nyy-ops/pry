@@ -1,4 +1,5 @@
 // pry · © 2026 Jay · https://github.com/ag0nyy-ops/pry · MIT, see LICENSE
+import PDFKit
 import XCTest
 @testable import PryCore
 import PryShared
@@ -410,5 +411,51 @@ final class SpeedPathTests: XCTestCase {
         XCTAssertEqual(step("f10", -1), "f2")
         XCTAssertNil(step("f10", 1))
         XCTAssertNil(step("f1", -1))
+    }
+}
+
+final class LostWorkTests: XCTestCase {
+    func testALongFileNameCanBeSaved() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let f = dir.appendingPathComponent(String(repeating: "n", count: 251) + ".txt")   // 255 bytes
+        try Data("old".utf8).write(to: f)
+        try TextFile.save("new", .utf8, to: f)
+        XCTAssertEqual(try String(contentsOf: f, encoding: .utf8), "new")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 1)
+    }
+
+    func testShadingGivesUpRatherThanFreezing() {
+        // Without a deadline each of these takes over 15 seconds.
+        for (file, unit) in [("a.c", "/*a "), ("a.html", "<!--"), ("a.c", "\\\"")] {
+            let start = Date()
+            _ = Highlight.forFile(file)!.spans(String(repeating: unit, count: 40_000 / unit.utf8.count))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 5, unit)
+        }
+    }
+
+    func testFormFieldsCannotBeTypedInto() throws {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 10 100 30] /P 3 0 R >>",
+        ]
+        var pdf = "%PDF-1.7\n"
+        var offsets: [Int] = []
+        for (i, o) in objects.enumerated() {
+            offsets.append(pdf.utf8.count)
+            pdf += "\(i + 1) 0 obj\n\(o)\nendobj\n"
+        }
+        let xref = pdf.utf8.count
+        pdf += "xref\n0 \(objects.count + 1)\n0000000000 65535 f \n"
+        for o in offsets { pdf += String(format: "%010d 00000 n \n", o) }
+        pdf += "trailer\n<< /Size \(objects.count + 1) /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n"
+        let document = try XCTUnwrap(PDFDocument(data: Data(pdf.utf8)))
+        let page = try XCTUnwrap(document.page(at: 0))
+        XCTAssertEqual(page.annotations.map(\.isReadOnly), [false])
+        PDFForms.lock(document)
+        XCTAssertEqual(page.annotations.map(\.isReadOnly), [true])
     }
 }
