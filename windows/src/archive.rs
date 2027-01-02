@@ -673,6 +673,17 @@ pub fn human_size(n: u64) -> String {
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Vec2};
 
+/// The archive password box. True when Enter was pressed in it; that Enter is
+/// used up, or the list would also open the selected entry with it.
+pub fn password_field(ui: &mut egui::Ui, rect: Rect, password: &mut String) -> bool {
+    let field = egui::TextEdit::singleline(password).id(egui::Id::new("archive-password")).password(true).font(FontId::proportional(13.0));
+    let enter = ui.put(rect, field).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if enter {
+        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+    enter
+}
+
 pub struct View {
     pub format: Format,
     pub entries: Vec<Entry>,
@@ -1185,6 +1196,31 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(list(&path, Format::Zip).unwrap().len(), 20_000);
         println!("listed 20000 entries in {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn enter_in_the_password_field_does_not_open_the_selected_entry() {
+        let entry = Entry { name: "a.txt".into(), size: 1, packed: None, dir: false, encrypted: true, link: false };
+        let mut v = View::new(Format::Zip, vec![entry]);
+        v.selected = Some(0);
+        let ctx = egui::Context::default();
+        let mut password = String::new();
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let (mut go, mut open) = (false, None);
+        for events in [vec![], vec![], vec![enter]] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+            let input = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                go = password_field(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(170.0, 20.0)), &mut password);
+                open = v.ui(ui, Rect::from_min_max(Pos2::new(0.0, 30.0), screen.max), 1.0);
+            });
+            out.textures_delta.clear();
+            if !go {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("archive-password")));
+            }
+        }
+        assert!(go, "the Enter did reach the field");
+        assert_eq!(open, None);
     }
 
     #[test]

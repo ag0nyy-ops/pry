@@ -476,16 +476,12 @@ impl App {
         if !e.dirty {
             return true;
         }
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDCANCEL, IDYES, MB_ICONWARNING, MB_YESNOCANCEL};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_YESNOCANCEL};
         let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let text: Vec<u16> = format!("Save changes to {name}?").encode_utf16().chain(Some(0)).collect();
         let title: Vec<u16> = "pry".encode_utf16().chain(Some(0)).collect();
         let answer = unsafe { MessageBoxW(self.hwnd as _, text.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) };
-        match answer {
-            IDYES => Self::save_asking(hwnd, e),
-            IDCANCEL => false,
-            _ => true,
-        }
+        go_ahead(answer, || Self::save_asking(hwnd, e))
     }
 
     fn save_editor(&mut self) {
@@ -1580,11 +1576,8 @@ impl App {
                     row.gap();
                     row.item(ui, "pw-label", "password", Item::Label);
                     let r = Rect::from_min_size(Pos2::new(row.x, rect.center().y - 10.0), Vec2::new(170.0, 20.0));
-                    let resp = ui.put(r, egui::TextEdit::singleline(&mut self.archive_password).password(true).font(FontId::proportional(13.0)));
+                    go |= archive::password_field(ui, r, &mut self.archive_password);
                     row.x += 178.0;
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        go = true;
-                    }
                 }
                 if go {
                     self.start_extract(ui.ctx());
@@ -2098,8 +2091,30 @@ impl eframe::App for App {
     }
 }
 
+/// Whether to go on after "Save changes?". Only an explicit No discards:
+/// Cancel stays, and so does 0, which means the box couldn't be shown.
+fn go_ahead(answer: i32, save: impl FnOnce() -> bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, IDYES};
+    match answer {
+        IDYES => save(),
+        IDNO => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_an_explicit_no_discards_edits() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDNO, IDYES};
+        let unsaved = || panic!("only Yes saves");
+        assert!(super::go_ahead(IDNO, unsaved));
+        assert!(!super::go_ahead(IDCANCEL, unsaved));
+        assert!(!super::go_ahead(0, unsaved));
+        assert!(super::go_ahead(IDYES, || true));
+        assert!(!super::go_ahead(IDYES, || false));
+    }
+
     #[test]
     fn dates() {
         assert_eq!(super::civil(0), (1970, 1, 1));

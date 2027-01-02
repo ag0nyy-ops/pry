@@ -651,7 +651,7 @@ pub enum Key {
 
 /// Maps a key press inside the page to one of pry's shortcuts. Everything
 /// else (Ctrl+F, Ctrl+C, Ctrl+A, Ctrl+P) stays with the page.
-pub fn shortcut(vk: u32, ctrl: bool) -> Option<Key> {
+pub fn shortcut(vk: u32, ctrl: bool, alt: bool) -> Option<Key> {
     const VK_ESCAPE: u32 = 0x1B;
     const VK_LEFT: u32 = 0x25;
     const VK_RIGHT: u32 = 0x27;
@@ -662,6 +662,9 @@ pub fn shortcut(vk: u32, ctrl: bool) -> Option<Key> {
     const VK_OEM_PLUS: u32 = 0xBB;
     const VK_OEM_MINUS: u32 = 0xBD;
     const VK_NUMPAD0: u32 = 0x60;
+    // AltGr arrives as Ctrl+Alt: AltGr+Q types @ on a German keyboard and must
+    // not close pry. (The main window's keys are already filtered by winit.)
+    let ctrl = ctrl && !alt;
     match (vk, ctrl) {
         (0x57 | 0x51, true) => Some(Key::Close), // W, Q
         (0x45, true) => Some(Key::Convert),      // E
@@ -812,8 +815,8 @@ fn hook_shortcuts(webview: &wry::WebView, on_event: impl Fn(Event) + 'static) {
         if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
             return Ok(());
         }
-        let ctrl = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
-        if let Some(k) = shortcut(vk, ctrl) {
+        let down = |key: i32| unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(key) } < 0;
+        if let Some(k) = shortcut(vk, down(0x11), down(0x12)) {
             unsafe { args.SetHandled(true)? };
             on_event(Event::Key(k));
         }
@@ -975,13 +978,17 @@ UE5H\r\n\
 
     #[test]
     fn shortcuts_from_the_page() {
-        assert_eq!(shortcut(0x57, true), Some(Key::Close));
-        assert_eq!(shortcut(0xBB, true), Some(Key::ZoomIn));
-        assert_eq!(shortcut(0x7A, false), Some(Key::Fullscreen));
+        assert_eq!(shortcut(0x57, true, false), Some(Key::Close));
+        assert_eq!(shortcut(0xBB, true, false), Some(Key::ZoomIn));
+        assert_eq!(shortcut(0x7A, false, false), Some(Key::Fullscreen));
         // Find, copy and select all stay with the page.
-        assert_eq!(shortcut(0x46, true), None);
-        assert_eq!(shortcut(0x43, true), None);
-        assert_eq!(shortcut(0x41, true), None);
-        assert_eq!(shortcut(0x57, false), None);
+        assert_eq!(shortcut(0x46, true, false), None);
+        assert_eq!(shortcut(0x43, true, false), None);
+        assert_eq!(shortcut(0x41, true, false), None);
+        assert_eq!(shortcut(0x57, false, false), None);
+        // AltGr (Ctrl+Alt) types characters.
+        for vk in [0x51, 0x57, 0x45, 0x30] {
+            assert_eq!(shortcut(vk, true, true), None);
+        }
     }
 }
