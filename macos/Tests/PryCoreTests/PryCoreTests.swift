@@ -427,10 +427,12 @@ final class LostWorkTests: XCTestCase {
     }
 
     func testShadingGivesUpRatherThanFreezing() {
-        let start = Date()
-        _ = Highlight.forFile("a.c")!.spans(String(repeating: "/*a ", count: 70_000))
-        _ = Highlight.forFile("a.html")!.spans(String(repeating: "<!--", count: 70_000))
-        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+        // Without a deadline each of these takes over 15 seconds.
+        for (file, unit) in [("a.c", "/*a "), ("a.html", "<!--"), ("a.c", "\\\"")] {
+            let start = Date()
+            _ = Highlight.forFile(file)!.spans(String(repeating: unit, count: 40_000 / unit.utf8.count))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 5, unit)
+        }
     }
 
     func testFormFieldsCannotBeTypedInto() throws {
