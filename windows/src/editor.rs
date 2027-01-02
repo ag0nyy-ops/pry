@@ -922,7 +922,10 @@ impl Editor {
         let glyph = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let mut body = rect.shrink2(Vec2::new(8.0, 4.0));
 
-        // Find, replace and go-to bars sit on top of the text.
+        // Find, replace and go-to bars sit on top of the text. Asked before
+        // they run: Enter drops their field's focus, and the same Enter must
+        // not then land in the text, over the match it just selected.
+        let in_bar = ui.memory(|m| m.focused().is_some_and(|f| f != self.id));
         body.min.y += self.bars(ui, body);
         let status_h = row_h + 4.0;
         let text_rect = Rect::from_min_max(body.min, Pos2::new(body.max.x, body.max.y - status_h));
@@ -935,7 +938,7 @@ impl Editor {
         }
         ui.memory_mut(|m| m.set_focus_lock_filter(self.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
         let focused = ui.memory(|m| m.focused().is_none() || m.has_focus(self.id));
-        if focused {
+        if focused && !in_bar {
             self.handle_keys(ui, visible);
         }
         // Wheel scrolls.
@@ -970,7 +973,9 @@ impl Editor {
         }
 
         // Horizontal: keep the cursor column in view.
-        let cols_visible = (((text_rect.width() - gutter) / glyph).floor() as usize).max(8);
+        // No line is drawn past this, and a zero glyph width (no font) must
+        // not overflow the sums below.
+        let cols_visible = (((text_rect.width() - gutter) / glyph).floor() as usize).clamp(8, MAX_LINE_CHARS);
         let cur_line = self.line_of(self.cursor);
         let cur_disp = self.col_to_display(cur_line, self.col_of(self.cursor));
         if cur_disp < self.left_cols {
@@ -1282,6 +1287,32 @@ mod tests {
         // The first line's own range is 0..0, which tree-sitter reads as "to the end".
         assert!(e.spans(0..0).is_empty());
         assert!(!e.spans(1..e.rope.len_bytes()).is_empty());
+    }
+
+    /// Enter in find or go-to is for that field: it used to reach the text too
+    /// and replace the match just found with a line break.
+    #[test]
+    fn enter_in_a_bar_does_not_edit_the_text() {
+        for goto in [false, true] {
+            let ctx = egui::Context::default();
+            let mut e = ed("ab\ncd\n", None);
+            if goto {
+                (e.goto, e.goto_focus) = (Some("2".into()), true);
+            } else {
+                e.find = Some(Find { query: "cd".into(), replace: String::new(), replacing: false, focus: true });
+            }
+            let enter = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            for events in [vec![], vec![], vec![enter]] {
+                let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let r = ui.max_rect();
+                    e.ui(ui, r, 1.0);
+                });
+                out.textures_delta.clear();
+            }
+            assert_eq!(e.line_of(e.cursor), 1, "the Enter did reach the bar");
+            assert_eq!(e.text(), "ab\ncd\n");
+        }
     }
 
     #[test]
