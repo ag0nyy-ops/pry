@@ -87,7 +87,8 @@ final class EditorView: NSView, NSTextViewDelegate {
         status.textColor = NSColor(white: 0.6, alpha: 1)
         status.lineBreakMode = .byTruncatingTail
         addSubview(status)
-        shade()
+        // The text goes up first; shading a large file takes long enough to notice.
+        scheduleShade(after: 0.05)
         refresh()
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -130,10 +131,14 @@ final class EditorView: NSView, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) {
         note = nil
         setDirty(true)
+        scheduleShade(after: 0.2)
+    }
+
+    private func scheduleShade(after delay: Double) {
         pending?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.shade() }
         pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func textViewDidChangeSelection(_ notification: Notification) { refresh() }
