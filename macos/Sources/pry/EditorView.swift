@@ -235,6 +235,14 @@ final class CodeTextView: NSTextView {
         return s.substring(with: range)
     }
 
+    /// Escape closes the find bar from the text too, as it does on Windows.
+    override func cancelOperation(_ sender: Any?) {
+        guard enclosingScrollView?.isFindBarVisible == true else { return }
+        let hide = NSMenuItem()
+        hide.tag = NSTextFinder.Action.hideFindInterface.rawValue
+        performTextFinderAction(hide)
+    }
+
     override func insertNewline(_ sender: Any?) {
         let indent = TextFile.indent(in: contents, at: selectedRange().location)
         insertText(newline + indent, replacementRange: selectedRange())

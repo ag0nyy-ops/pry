@@ -352,6 +352,38 @@ final class ClipTests: XCTestCase {
     }
 }
 
+final class FindTests: XCTestCase {
+    private func index(_ data: Data) -> LineIndex {
+        let i = LineIndex(data: data)
+        while i.scan() {}
+        return i
+    }
+
+    func testStepsThroughEveryHitBothWaysAndWraps() {
+        let i = index(Data("one Two two\n\nthree\n\ttwo\n".utf8))
+        func hit(_ row: Int, _ column: Int, back: Bool = false) -> [Int]? {
+            i.find("two", row: row, column: column, backward: back).map { [$0.row, $0.range.location] }
+        }
+        XCTAssertEqual(hit(0, -1), [0, 4])
+        XCTAssertEqual(hit(0, 4), [0, 8])
+        XCTAssertEqual(hit(0, 8), [3, 8])          // the tab counts as eight columns
+        XCTAssertEqual(hit(3, 8), [0, 4])          // round to the top
+        XCTAssertEqual(hit(0, 4, back: true), [3, 8])
+        XCTAssertEqual(hit(3, 8, back: true), [0, 8])
+        XCTAssertNil(i.find("four", row: 0, column: -1, backward: false))
+        XCTAssertNil(i.find("", row: 0, column: -1, backward: false))
+        XCTAssertNil(i.find("two", row: 0, column: -1, backward: false) { true })
+    }
+
+    func testOnlyHitComesBackAndUTF16IsSearched() {
+        let i = index(Data("a\nneedle\nb".utf8))
+        XCTAssertEqual(i.find("needle", row: 1, column: 0, backward: false)?.row, 1)
+        let wide = index(Data([0xFF, 0xFE]) + "x\r\nCAFÉ\r\n".data(using: .utf16LittleEndian)!)
+        XCTAssertEqual(wide.find("café", row: 0, column: -1, backward: false),
+                       LineIndex.Match(row: 1, range: NSRange(location: 0, length: 4)))
+    }
+}
+
 final class SpeedPathTests: XCTestCase {
     func testLineLimitEdges() {
         func over(_ s: String) -> Bool { TextFile.hasLine(over: 4, in: Data(s.utf8)) }

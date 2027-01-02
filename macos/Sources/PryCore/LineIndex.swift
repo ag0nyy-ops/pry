@@ -109,6 +109,61 @@ public final class LineIndex: @unchecked Sendable {
         return r.start..<e
     }
 
+    /// Row `i` as the text view shows it: tabs expanded to the next multiple of 8.
+    public func shown(_ i: Int) -> String {
+        let s = line(i)
+        guard s.utf8.contains(9) else { return s }
+        var out = "", column = 0
+        for c in s {
+            if c == "\t" {
+                let n = 8 - column % 8
+                out += String(repeating: " ", count: n)
+                column += n
+            } else {
+                out.append(c)
+                column += 1
+            }
+        }
+        return out
+    }
+
+    /// Every case-insensitive hit of `query` in `s`, as UTF-16 ranges.
+    public static func matches(of query: String, in s: String) -> [NSRange] {
+        let text = s as NSString
+        var found: [NSRange] = [], from = 0
+        while from < text.length {
+            let r = text.range(of: query, options: .caseInsensitive, range: NSRange(location: from, length: text.length - from))
+            guard r.location != NSNotFound, r.length > 0 else { break }
+            found.append(r)
+            from = r.location + r.length
+        }
+        return found
+    }
+
+    public struct Match: Equatable, Sendable {
+        public let row: Int
+        public let range: NSRange   // in `shown(row)`
+        public init(row: Int, range: NSRange) { (self.row, self.range) = (row, range) }
+    }
+
+    /// The next hit after (or before) `column` on `row`, wrapping round the file.
+    /// Only rows indexed so far are searched. `cancelled` is asked now and then.
+    // ponytail: decodes row by row, and misses a hit split across two pieces of a
+    // line over `maxLineBytes`. A byte search if either matters.
+    public func find(_ query: String, row: Int, column: Int, backward: Bool, cancelled: () -> Bool = { false }) -> Match? {
+        let n = lineCount
+        guard n > 0, !query.isEmpty else { return nil }
+        let first = min(max(0, row), n - 1)
+        for step in 0...n {
+            if step % 1024 == 0, cancelled() { return nil }
+            let i = ((first + (backward ? -step : step)) % n + n) % n
+            var hits = Self.matches(of: query, in: shown(i))
+            if step == 0 { hits = hits.filter { backward ? $0.location < column : $0.location > column } }
+            if let hit = backward ? hits.last : hits.first { return Match(row: i, range: hit) }
+        }
+        return nil
+    }
+
     public func line(_ i: Int) -> String {
         guard let r = range(ofLine: i) else { return "" }
         let start = i == 0 ? min(bom, r.upperBound) : r.lowerBound
