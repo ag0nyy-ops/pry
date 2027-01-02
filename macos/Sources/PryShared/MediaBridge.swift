@@ -33,5 +33,7 @@ import AppKit
     /// A clip is being written. Cancelling stops it and removes what was written.
     var savingClip: Bool { get }
     func cancelClip()
+    /// Another file is on its way in: a clip started from here on would be cut off.
+    func lockForLeaving()
     func stop()
 }

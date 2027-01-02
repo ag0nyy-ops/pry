@@ -19,6 +19,7 @@ import PryShared
     private var peaksStarted = false
     private var ffmpeg: Process?
     private var stopped = false
+    private var leaving = false
     private var playingSince: Date?
     private var advanced = false      // VLC's clock moved or video showed
     private var userPaused = false, userSeeked = false, atEnd = false
@@ -103,6 +104,7 @@ import PryShared
     public func markOut() { timeline.markEnd() }
     public func saveClip() { timeline.saveClip() }
     public var savingClip: Bool { timeline.busy }
+    public func lockForLeaving() { leaving = true }
     public func cancelClip() {
         stopped = true   // the worker won't try the next container
         if let p = chop, p.isRunning {
@@ -225,6 +227,7 @@ import PryShared
     /// Saves start..end as "name clip.ext" next to the file. The source is only
     /// read. If its container can't take a stream copy, the clip goes into mkv.
     private func cut(start: Double, end: Double, exact: Bool) {
+        guard !leaving else { return }
         let exe = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ffmpeg")
         guard FileManager.default.isExecutableFile(atPath: exe.path) else { timeline.note = "ffmpeg is missing from this build"; return }
         let source = url, dir = source.deletingLastPathComponent()

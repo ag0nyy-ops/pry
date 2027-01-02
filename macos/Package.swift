@@ -18,5 +18,6 @@ let package = Package(
         .target(name: "PryMedia", dependencies: ["PryShared", "VLCKit"]),
         .executableTarget(name: "pry", dependencies: ["PryCore", "PryShared"]),
         .testTarget(name: "PryCoreTests", dependencies: ["PryCore", "PryShared"]),
+        .testTarget(name: "PryAppTests", dependencies: ["pry", "PryCore", "PryShared"]),
     ]
 )

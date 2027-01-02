@@ -29,6 +29,29 @@ public final class LineIndex: @unchecked Sendable {
     public var lineCount: Int { lock.lock(); defer { lock.unlock() }; return lines }
     public var isComplete: Bool { lock.lock(); defer { lock.unlock() }; return scanned >= data.count }
 
+    /// A piece of another index's bytes, starting on a row.
+    private init(piece: Data, bom: Int, unit: Int, bigEndian: Bool) {
+        (data, self.bom, self.unit, self.bigEndian) = (piece, bom, unit, bigEndian)
+    }
+
+    /// Rows `block * stride` onward, read from the file rather than the mapping:
+    /// reading a mapping past where another program has since cut the file kills the app.
+    /// Nil if the file no longer reaches that far.
+    private func piece(_ block: Int, from file: FileHandle) -> LineIndex? {
+        lock.lock()
+        let start = anchors[block], end = block + 1 < anchors.count ? anchors[block + 1] : scanned
+        lock.unlock()
+        var bytes = Data()
+        if end > start {
+            guard (try? file.seek(toOffset: UInt64(start))) != nil,
+                  let read = try? file.read(upToCount: end - start), read.count == end - start else { return nil }
+            bytes = read
+        }
+        let part = LineIndex(piece: bytes, bom: block == 0 ? bom : 0, unit: unit, bigEndian: bigEndian)
+        while part.scan() {}
+        return part
+    }
+
     /// Where the row after the one starting at `p` begins.
     private func next(_ base: UnsafeRawPointer, _ p: Int) -> Int {
         let size = data.count, limit = min(size, p + Self.maxLineBytes + unit)
@@ -148,16 +171,32 @@ public final class LineIndex: @unchecked Sendable {
 
     /// The next hit after (or before) `column` on `row`, wrapping round the file.
     /// Only rows indexed so far are searched. `cancelled` is asked now and then.
+    /// With `url`, the file is read instead of the mapping, and a file cut short ends the search.
     // ponytail: decodes row by row, and misses a hit split across two pieces of a
     // line over `maxLineBytes`. A byte search if either matters.
-    public func find(_ query: String, row: Int, column: Int, backward: Bool, cancelled: () -> Bool = { false }) -> Match? {
+    public func find(_ query: String, row: Int, column: Int, backward: Bool, reading url: URL? = nil,
+                     cancelled: () -> Bool = { false }) -> Match? {
         let n = lineCount
         guard n > 0, !query.isEmpty else { return nil }
         let first = min(max(0, row), n - 1)
+        let file = url.flatMap { try? FileHandle(forReadingFrom: $0) }
+        if url != nil && file == nil { return nil }
+        defer { try? file?.close() }
+        var part: (block: Int, rows: LineIndex)?
         for step in 0...n {
             if step % 1024 == 0, cancelled() { return nil }
             let i = ((first + (backward ? -step : step)) % n + n) % n
-            var hits = Self.matches(of: query, in: shown(i))
+            let text: String
+            if let file {
+                if part?.block != i / Self.stride {
+                    guard let rows = piece(i / Self.stride, from: file) else { return nil }
+                    part = (i / Self.stride, rows)
+                }
+                text = part!.rows.shown(i % Self.stride)
+            } else {
+                text = shown(i)
+            }
+            var hits = Self.matches(of: query, in: text)
             if step == 0 { hits = hits.filter { backward ? $0.location < column : $0.location > column } }
             if let hit = backward ? hits.last : hits.first { return Match(row: i, range: hit) }
         }

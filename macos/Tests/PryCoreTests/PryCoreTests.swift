@@ -459,3 +459,39 @@ final class LostWorkTests: XCTestCase {
         XCTAssertEqual(page.annotations.map(\.isReadOnly), [true])
     }
 }
+
+final class TruncatedFindTests: XCTestCase {
+    private func scratch(_ data: Data) throws -> (url: URL, index: LineIndex) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pry-\(UUID().uuidString)")
+        try data.write(to: url)
+        let index = LineIndex(data: try Data(contentsOf: url, options: .alwaysMapped))
+        while index.scan() {}
+        return (url, index)
+    }
+
+    func testAFileCutShortDuringAFindDoesNotCrash() throws {
+        let (url, index) = try scratch(Data(String(repeating: "line\n", count: 200_000).utf8))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hit = index.find("needle", row: 0, column: -1, backward: false, reading: url) {
+            truncate(url.path, 0)   // after the search has started
+            return false
+        }
+        XCTAssertNil(hit)
+    }
+
+    func testReadingTheFileFindsWhatTheMappingDoes() throws {
+        let long = String(repeating: "é", count: 20_000) + " two"
+        let text = String(repeating: "one\n", count: 130) + long + "\r\n\ttwo"
+        for data in [Data(text.utf8), Data([0xEF, 0xBB, 0xBF]) + Data("two\n\(text)".utf8),
+                     Data([0xFF, 0xFE]) + text.data(using: .utf16LittleEndian)!] {
+            let (url, index) = try scratch(data)
+            defer { try? FileManager.default.removeItem(at: url) }
+            var row = 0, column = -1
+            for _ in 0..<4 {
+                let mapped = try XCTUnwrap(index.find("two", row: row, column: column, backward: false))
+                XCTAssertEqual(index.find("two", row: row, column: column, backward: false, reading: url), mapped)
+                (row, column) = (mapped.row, mapped.range.location)
+            }
+        }
+    }
+}

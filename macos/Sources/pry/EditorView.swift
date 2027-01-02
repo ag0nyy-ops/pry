@@ -188,7 +188,7 @@ final class EditorView: NSView, NSTextViewDelegate {
             alert.informativeText = "Saving replaces what is there now with your version."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Save Anyway")
-            guard alert.runModal() == .alertSecondButtonReturn else { return false }
+            guard Ask.run(alert) == .alertSecondButtonReturn else { return false }
         }
         do {
             disk = try TextFile.save(text.string, encoding, to: url)
@@ -199,7 +199,7 @@ final class EditorView: NSView, NSTextViewDelegate {
             let alert = NSAlert()
             alert.messageText = "Couldn’t save \(url.lastPathComponent)"
             alert.informativeText = error.localizedDescription
-            alert.runModal()
+            Ask.run(alert)
             return false
         }
     }
@@ -212,7 +212,7 @@ final class EditorView: NSView, NSTextViewDelegate {
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Don’t Save")
-        switch alert.runModal() {
+        switch Ask.run(alert) {
         case .alertFirstButtonReturn: return save()
         case .alertSecondButtonReturn: return false
         default:
