@@ -100,10 +100,17 @@ public enum TextFile {
 
     /// The line ending most lines use.
     public static func newline(of text: String) -> String {
-        var crlf = 0, lf = 0, last: UInt8 = 0
-        for b in text.utf8 {
-            if b == 0x0A { lf += 1; if last == 0x0D { crlf += 1 } }
-            last = b
+        var crlf = 0, lf = 0
+        var copy = text
+        copy.withUTF8 { b in
+            guard let base = b.baseAddress else { return }
+            var p = 0
+            while p < b.count, let hit = memchr(base + p, 0x0A, b.count - p) {
+                let at = UnsafeRawPointer(base).distance(to: hit)
+                lf += 1
+                if at > 0, base[at - 1] == 0x0D { crlf += 1 }
+                p = at + 1
+            }
         }
         return crlf * 2 > lf ? "\r\n" : "\n"
     }
@@ -122,11 +129,37 @@ public enum TextFile {
     public static let maxEditLine = 200_000
 
     public static func hasLine(over limit: Int, in data: Data) -> Bool {
-        var n = 0
-        for b in data {
-            if b == 0x0A { n = 0 } else { n += 1; if n > limit { return true } }
+        // memchr, not a byte loop: this runs on every text file opened.
+        data.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+            guard let base = b.baseAddress else { return false }
+            var p = 0
+            while b.count - p > limit {
+                guard let hit = memchr(base + p, 0x0A, limit + 1) else { return true }
+                p = base.distance(to: hit) + 1
+            }
+            return false
         }
-        return false
+    }
+
+    /// The regular file `delta` (1 or -1) steps from `url` in its folder, in Finder order.
+    /// One pass over the names, not a sort, and only candidates are stat'ed: big folders stay quick.
+    public static func neighbor(of url: URL, _ delta: Int) -> URL? {
+        func before(_ a: String, _ b: String) -> Bool {
+            let r = a.localizedStandardCompare(b)
+            return r == .orderedSame ? a < b : r == .orderedAscending
+        }
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: url.deletingLastPathComponent(), includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? []
+        let current = url.lastPathComponent
+        var best: (name: String, url: URL)?
+        for f in files {
+            let name = f.lastPathComponent
+            guard name != current, delta > 0 ? before(current, name) : before(name, current) else { continue }
+            if let best, delta > 0 ? !before(name, best.name) : !before(best.name, name) { continue }
+            guard (try? f.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            best = (name, f)
+        }
+        return best?.url
     }
 
     /// Whether what is on disk is no longer what was read or last written. A deleted file counts.
