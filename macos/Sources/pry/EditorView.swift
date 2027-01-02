@@ -19,6 +19,10 @@ final class EditorView: NSView, NSTextViewDelegate {
     private let status = NSTextField(labelWithString: "")
     private var note: String?
     private var pending: DispatchWorkItem?
+    /// The bytes as last read or written, to notice another program's changes.
+    private var disk: Data
+    private var leaving = false
+    private let history = UndoManager()   // this file's own history, not the window's
 
     private(set) var editing = false
     private(set) var dirty = false
@@ -26,8 +30,9 @@ final class EditorView: NSView, NSTextViewDelegate {
 
     var zoom: CGFloat = 1 { didSet { if zoom != oldValue { applyFont() } } }
 
-    init(url: URL, contents: String, encoding: TextEncoding, zoom: CGFloat) {
+    init(url: URL, contents: String, encoding: TextEncoding, disk: Data, zoom: CGFloat) {
         self.url = url
+        self.disk = disk
         self.encoding = encoding
         self.newline = TextFile.newline(of: contents)
         self.highlight = contents.utf8.count <= Self.maxHighlightBytes ? Highlight.forFile(url.lastPathComponent) : nil
@@ -133,6 +138,8 @@ final class EditorView: NSView, NSTextViewDelegate {
 
     func textViewDidChangeSelection(_ notification: Notification) { refresh() }
 
+    func undoManager(for view: NSTextView) -> UndoManager? { history }
+
     private func setDirty(_ d: Bool) {
         let changed = d != dirty
         dirty = d
@@ -142,8 +149,7 @@ final class EditorView: NSView, NSTextViewDelegate {
     }
 
     private func refresh() {
-        let before = (text.string as NSString).substring(to: min(text.selectedRange().location, storage.length))
-        let line = before.utf8.reduce(into: 1) { if $1 == 0x0A { $0 += 1 } }
+        let line = TextFile.lineNumber(in: storage.mutableString, at: text.selectedRange().location)
         var parts = ["Ln \(line)"]
         if let h = highlight { parts.append(h.name) }
         if let e = encoding.label { parts.append(e) }
@@ -153,7 +159,14 @@ final class EditorView: NSView, NSTextViewDelegate {
         status.stringValue = parts.joined(separator: " · ")
     }
 
+    /// Another file is on its way in: nothing typed from here on could be saved.
+    func lockForLeaving() {
+        leaving = true
+        text.isEditable = false
+    }
+
     func toggleEditing() {
+        guard !leaving else { return }
         editing.toggle()
         text.isEditable = editing
         if editing { focus() }
@@ -164,8 +177,16 @@ final class EditorView: NSView, NSTextViewDelegate {
     @discardableResult
     func save() -> Bool {
         guard dirty else { return true }
+        if TextFile.changed(url, since: disk) {
+            let alert = NSAlert()
+            alert.messageText = "\(url.lastPathComponent) was changed or deleted by another program"
+            alert.informativeText = "Saving replaces what is there now with your version."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Save Anyway")
+            guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        }
         do {
-            try TextFile.save(text.string, encoding, to: url)
+            disk = try TextFile.save(text.string, encoding, to: url)
             note = "saved"
             setDirty(false)
             return true
@@ -200,14 +221,17 @@ final class EditorView: NSView, NSTextViewDelegate {
 final class CodeTextView: NSTextView {
     var newline = "\n"
 
+    /// The live text, without bridging the whole document on every key.
+    private var contents: NSString { textStorage?.mutableString ?? (string as NSString) }
+
     private var currentLine: String {
-        let s = string as NSString
+        let s = contents
         let range = s.lineRange(for: NSRange(location: selectedRange().location, length: 0))
         return s.substring(with: range)
     }
 
     override func insertNewline(_ sender: Any?) {
-        let indent = currentLine.prefix { $0 == " " || $0 == "\t" }
+        let indent = TextFile.indent(in: contents, at: selectedRange().location)
         insertText(newline + indent, replacementRange: selectedRange())
     }
 

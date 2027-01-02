@@ -102,13 +102,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-        Viewer.shared.editor?.confirmLeave() == false ? .terminateCancel : .terminateNow
+        Viewer.shared.confirmLeave() ? .terminateNow : .terminateCancel
     }
 }
 
-/// Asks about unsaved edits before the window closes.
+/// Asks about unsaved edits, or a clip still saving, before the window closes.
 final class CloseGuard: NSObject, NSWindowDelegate {
-    func windowShouldClose(_ sender: NSWindow) -> Bool { Viewer.shared.editor?.confirmLeave() ?? true }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { Viewer.shared.confirmLeave() }
 }
 
 /// Owns the single window and whatever it is showing.
@@ -187,8 +187,22 @@ final class Viewer: ObservableObject {
         NSApp.activate()
     }
 
+    /// Before anything that would drop unsaved edits or a clip being saved. True means go ahead.
+    func confirmLeave() -> Bool {
+        guard editor?.confirmLeave() ?? true else { return false }
+        guard let media, media.savingClip else { return true }
+        let alert = NSAlert()
+        alert.messageText = "A clip is still being saved"
+        alert.addButton(withTitle: "Keep Saving")
+        alert.addButton(withTitle: "Discard Clip")
+        // It may also finish while the question is up.
+        if alert.runModal() == .alertSecondButtonReturn { media.cancelClip() }
+        return !media.savingClip
+    }
+
     func open(_ url: URL) {
-        guard editor?.confirmLeave() ?? true else { return }
+        guard confirmLeave() else { return }
+        editor?.lockForLeaving()
         generation += 1
         let gen = generation
         self.url = url
@@ -200,6 +214,9 @@ final class Viewer: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let header: [UInt8]
             do {
+                // Opening a pipe or a device would hang the thread until something writes to it.
+                let type = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.type] as? FileAttributeType
+                guard type == .typeRegular else { throw CocoaError(.fileReadUnknown) }
                 let fh = try FileHandle(forReadingFrom: url)
                 header = [UInt8](try fh.read(upToCount: Detect.headerSize) ?? Data())
                 try? fh.close()
@@ -212,11 +229,16 @@ final class Viewer: ObservableObject {
             let engine = kind == .audio || kind == .video ? MediaEngine.load() : nil
             engine?.warmUp()
             // Text up to 10 MB opens in the editor; its bytes are read here, off the main thread.
-            var file: (text: String, encoding: TextEncoding)?
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            if kind == .text, size <= TextFile.maxEditBytes, let data = try? Data(contentsOf: url) {
-                file = TextFile.decode(data)
+            var file: (text: String, encoding: TextEncoding, disk: Data)?
+            var binaryAfterAll = false
+            var tooWide = false
+            if kind == .text, TextFile.size(of: url) <= TextFile.maxEditBytes, let data = try? Data(contentsOf: url) {
+                if TextFile.hasLine(over: TextFile.maxEditLine, in: data) { tooWide = true }
+                else if let d = TextFile.decode(data) { file = (d.text, d.encoding, data) }
+                // A text-looking start with NUL bytes further in is a binary file.
+                else if data.contains(0), !header.starts(with: [0xFF, 0xFE]), !header.starts(with: [0xFE, 0xFF]) { binaryAfterAll = true }
             }
+            let asHex = binaryAfterAll, longLines = tooWide
             DispatchQueue.main.async {
                 guard gen == self.generation else { return }
                 Bench.set("kind", kind.rawValue)
@@ -227,8 +249,9 @@ final class Viewer: ObservableObject {
                     self.host.onError = { if gen == self.generation { self.showError("Can't play this file.", url: url) } }
                     self.show(engine.make(url: url, audio: kind == .audio, host: self.host))
                 case .text:
-                    if let file { self.showEditor(url, file.text, file.encoding) }
-                    else { self.show(self.makeRows(url: url, hex: false)) }
+                    if let file { self.showEditor(url, file.text, file.encoding, file.disk) }
+                    else if longLines { self.showBanner("Lines too long to edit, shown read-only.", url: url, hex: false) }
+                    else { self.show(self.makeRows(url: url, hex: asHex)) }
                 case .binary:
                     if Self.quickLookable(url) { self.showPreview(url) }
                     else { self.showBanner("Unknown file type, shown as hex. \(Self.fileInfo(url))", url: url) }
@@ -244,7 +267,7 @@ final class Viewer: ObservableObject {
     }
 
     /// One line on top, and the file's bytes under it when it can be read.
-    private func showBanner(_ message: String, url: URL?) {
+    private func showBanner(_ message: String, url: URL?, hex: Bool = true) {
         let v = NSView()
         let label = NSTextField(labelWithString: message)
         label.textColor = .lightGray
@@ -252,8 +275,9 @@ final class Viewer: ObservableObject {
         label.lineBreakMode = .byTruncatingTail
         v.addSubview(label)
         var rows: RowsView?
-        if let url { rows = makeRows(url: url, hex: true); v.addSubview(rows!) }
+        if let url { rows = makeRows(url: url, hex: hex); v.addSubview(rows!) }
         show(v)
+        if !hex { DispatchQueue.main.async { Bench.mark("rows_ms"); Bench.finish() } }
         let b = content.bounds, lh: CGFloat = 28
         label.frame = NSRect(x: 12, y: b.height - lh + 6, width: b.width - 24, height: 18)
         label.autoresizingMask = [.width, .minYMargin]
@@ -261,8 +285,8 @@ final class Viewer: ObservableObject {
         rows?.autoresizingMask = [.width, .height]
     }
 
-    private func showEditor(_ url: URL, _ text: String, _ encoding: TextEncoding) {
-        let e = EditorView(url: url, contents: text, encoding: encoding, zoom: quick.zoomValue)
+    private func showEditor(_ url: URL, _ text: String, _ encoding: TextEncoding, _ disk: Data) {
+        let e = EditorView(url: url, contents: text, encoding: encoding, disk: disk, zoom: quick.zoomValue)
         e.onChange = { [weak self, weak e] in
             guard let self, let e, e === self.editor else { return }
             self.isEditing = e.editing
@@ -360,15 +384,17 @@ final class Viewer: ObservableObject {
     /// Next or previous file in the same folder, in Finder order.
     func step(_ delta: Int) {
         guard let url else { return }
+        let gen = generation
         DispatchQueue.global(qos: .userInitiated).async {
             let dir = url.deletingLastPathComponent()
             let files = ((try? FileManager.default.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? [])
-                .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+                .filter { (try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
                 .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
             guard let i = files.firstIndex(where: { $0.lastPathComponent == url.lastPathComponent }),
                   files.indices.contains(i + delta) else { return }
-            DispatchQueue.main.async { self.open(files[i + delta]) }
+            // Something else opened while the folder was being read: leave it up.
+            DispatchQueue.main.async { if gen == self.generation { self.open(files[i + delta]) } }
         }
     }
 }
@@ -573,7 +599,14 @@ enum Bench {
         // `--snapshot out.png`: the window's layers half a second later, once everything has drawn.
         // VLC's video surface is not included.
         guard let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count else { exit(code) }
+        let target = URL(fileURLWithPath: CommandLine.arguments[i + 1])
+        // A forgotten output name would otherwise write a picture over the file to open.
+        guard target.pathExtension.lowercased() == "png" else {
+            FileHandle.standardError.write(Data("--snapshot needs a .png file name\n".utf8))
+            exit(1)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            var saved = false
             if let w = NSApp.windows.first, let v = w.contentView, let layer = v.layer,
                let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width * w.backingScaleFactor),
                                           pixelsHigh: Int(v.bounds.height * w.backingScaleFactor), bitsPerSample: 8,
@@ -582,9 +615,9 @@ enum Bench {
                let ctx = NSGraphicsContext(bitmapImageRep: rep)?.cgContext {
                 ctx.scaleBy(x: w.backingScaleFactor, y: w.backingScaleFactor)
                 layer.render(in: ctx)
-                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+                saved = (try? rep.representation(using: .png, properties: [:])?.write(to: target, options: .atomic)) != nil
             }
-            exit(code)
+            exit(saved ? code : 1)
         }
     }
 

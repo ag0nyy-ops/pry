@@ -113,18 +113,71 @@ public enum TextFile {
         "\(name.hasPrefix(".") ? "" : ".")\(name).pry-\(ProcessInfo.processInfo.processIdentifier).tmp"
     }
 
-    /// Writes a temp file next to the original with the original's permissions, then swaps it in.
-    public static func save(_ text: String, _ encoding: TextEncoding, to url: URL) throws {
+    /// A file's bytes' size, through symlinks. An unknown size counts as too big to edit.
+    public static func size(of url: URL) -> Int {
+        (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? Int.max
+    }
+
+    /// A longer line than this makes the editor's layout stall the app.
+    public static let maxEditLine = 200_000
+
+    public static func hasLine(over limit: Int, in data: Data) -> Bool {
+        var n = 0
+        for b in data {
+            if b == 0x0A { n = 0 } else { n += 1; if n > limit { return true } }
+        }
+        return false
+    }
+
+    /// Whether what is on disk is no longer what was read or last written. A deleted file counts.
+    public static func changed(_ url: URL, since loaded: Data) -> Bool {
+        (try? Data(contentsOf: url.resolvingSymlinksInPath())) != loaded
+    }
+
+    /// The line `location` (in UTF-16 units) is on, counting from 1, without copying the text.
+    public static func lineNumber(in s: NSString, at location: Int) -> Int {
+        var line = 1, i = 0
+        let end = min(location, s.length)
+        var buf = [unichar](repeating: 0, count: 8192)
+        while i < end {
+            let n = min(buf.count, end - i)
+            s.getCharacters(&buf, range: NSRange(location: i, length: n))
+            for k in 0..<n where buf[k] == 0x0A { line += 1 }
+            i += n
+        }
+        return line
+    }
+
+    /// The spaces and tabs before `location` on its line: what Enter repeats there.
+    public static func indent(in s: NSString, at location: Int) -> String {
+        let start = s.lineRange(for: NSRange(location: location, length: 0)).location
+        let before = s.substring(with: NSRange(location: start, length: location - start))
+        return String(before.prefix { $0 == " " || $0 == "\t" })
+    }
+
+    /// Writes a temp file next to the original, then swaps it in. The temp file is private
+    /// from the start and takes the original's permissions; a file that has to be created
+    /// again stays private. A read-only file is left alone. Returns the bytes written.
+    @discardableResult
+    public static func save(_ text: String, _ encoding: TextEncoding, to url: URL) throws -> Data {
         let data = try encode(text, encoding)
         let fm = FileManager.default
         let target = url.resolvingSymlinksInPath()   // save through a symlink, not over it
+        let exists = fm.fileExists(atPath: target.path)
+        if exists && !fm.isWritableFile(atPath: target.path) { throw CocoaError(.fileWriteNoPermission) }
         let tmp = target.deletingLastPathComponent().appendingPathComponent(temporaryName(target.lastPathComponent))
+        try? fm.removeItem(at: tmp)   // left over from a crash
         let perms = (try? fm.attributesOfItem(atPath: target.path))?[.posixPermissions]
-        guard fm.createFile(atPath: tmp.path, contents: data, attributes: perms.map { [.posixPermissions: $0] }) else {
+        guard fm.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw CocoaError(.fileWriteNoPermission)
         }
         do {
-            if fm.fileExists(atPath: target.path) {
+            let fh = try FileHandle(forWritingTo: tmp)
+            defer { try? fh.close() }
+            try fh.write(contentsOf: data)
+            try fh.synchronize()
+            if exists {
+                if let perms { try fm.setAttributes([.posixPermissions: perms], ofItemAtPath: tmp.path) }
                 _ = try fm.replaceItemAt(target, withItemAt: tmp)
             } else {
                 try fm.moveItem(at: tmp, to: target)
@@ -133,5 +186,6 @@ public enum TextFile {
             try? fm.removeItem(at: tmp)
             throw error
         }
+        return data
     }
 }

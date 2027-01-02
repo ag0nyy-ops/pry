@@ -102,6 +102,34 @@ final class LineIndexTests: XCTestCase {
         XCTAssertEqual(idx.line(1), "café")
     }
 
+    func testLongLinesGoOnInTheNextRow() {
+        let long = "a" + String(repeating: "é", count: 20_000)
+        let idx = LineIndex(data: Data((long + "\nlast\n").utf8))
+        while idx.scan(chunk: 100) {}
+        var joined = ""
+        for i in 0..<idx.lineCount {
+            joined += idx.line(i)
+            if idx.endsLine(i) { joined += "\n" }
+        }
+        XCTAssertEqual(joined, long + "\nlast\n")
+        XCTAssertEqual(idx.lineCount, 4)   // 40,001 bytes in three rows, then "last"
+    }
+
+    func testUTF16Lines() {
+        for (bom, encoding) in [([0xFF, 0xFE] as [UInt8], String.Encoding.utf16LittleEndian), ([0xFE, 0xFF], .utf16BigEndian)] {
+            let body = "one\r\n\u{0A0A} two\nthree"
+            let idx = LineIndex(data: Data(bom) + body.data(using: encoding)!)
+            while idx.scan() {}
+            XCTAssertEqual(idx.lineCount, 3)
+            XCTAssertEqual((0..<3).map { idx.line($0) }, ["one", "\u{0A0A} two", "three"])
+        }
+    }
+
+    func testVeryLongLineIsFound() {
+        XCTAssertFalse(TextFile.hasLine(over: 4, in: Data("abcd\nabcd\n".utf8)))
+        XCTAssertTrue(TextFile.hasLine(over: 4, in: Data("ab\nabcde".utf8)))
+    }
+
     func testHexRow() {
         let d = Data("Hello, pry!".utf8)
         XCTAssertEqual(Hex.rowCount(d.count), 1)
@@ -220,6 +248,68 @@ final class TextFileTests: XCTestCase {
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path).sorted(), [".env", "link.env"])
     }
 
+    private func scratch() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testAnotherProgramsChangeIsNoticed() throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let f = dir.appendingPathComponent(".env")
+        let written = try TextFile.save("A=1\n", .utf8, to: f)
+        XCTAssertFalse(TextFile.changed(f, since: written))
+        try Data("A=2\n".utf8).write(to: f)
+        XCTAssertTrue(TextFile.changed(f, since: written))
+        try FileManager.default.removeItem(at: f)
+        XCTAssertTrue(TextFile.changed(f, since: written))
+        // Created again, it is private: it may hold secrets.
+        try TextFile.save("A=3\n", .utf8, to: f)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: f.path)[.posixPermissions] as? Int, 0o600)
+    }
+
+    func testReadOnlyFileIsLeftAlone() throws {
+        let fm = FileManager.default
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let f = dir.appendingPathComponent("locked.txt")
+        try Data("keep\n".utf8).write(to: f)
+        try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: f.path)
+        XCTAssertThrowsError(try TextFile.save("lost\n", .utf8, to: f))
+        XCTAssertEqual(try String(contentsOf: f, encoding: .utf8), "keep\n")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path), ["locked.txt"])
+    }
+
+    func testSizeIsTheTargetsThroughASymlink() throws {
+        let fm = FileManager.default
+        let dir = try scratch()
+        defer { try? fm.removeItem(at: dir) }
+        let f = dir.appendingPathComponent("big.log"), link = dir.appendingPathComponent("latest.log")
+        try Data(count: 100_000).write(to: f)
+        try fm.createSymbolicLink(at: link, withDestinationURL: f)
+        XCTAssertEqual(TextFile.size(of: link), 100_000)
+        XCTAssertEqual(TextFile.size(of: dir.appendingPathComponent("missing")), Int.max)
+    }
+
+    func testLineNumberAndIndent() {
+        let s = "😀\r\nb\n    key: v" as NSString
+        XCTAssertEqual(TextFile.lineNumber(in: s, at: 0), 1)
+        XCTAssertEqual(TextFile.lineNumber(in: s, at: 4), 2)
+        XCTAssertEqual(TextFile.lineNumber(in: s, at: s.length + 50), 3)
+        XCTAssertEqual(TextFile.indent(in: s, at: 6), "")
+        XCTAssertEqual(TextFile.indent(in: s, at: 8), "  ")
+        XCTAssertEqual(TextFile.indent(in: s, at: s.length), "    ")
+    }
+
+    func testPicturesInAnMP4BoxAreNotVideo() {
+        let heic: [UInt8] = [0, 0, 0, 24] + Array("ftypheic".utf8) + [0, 0, 0, 0]
+        XCTAssertEqual(Detect.kind(header: heic, ext: "heic"), .binary)
+        let mp4: [UInt8] = [0, 0, 0, 24] + Array("ftypisom".utf8) + [0, 0, 0, 0]
+        XCTAssertEqual(Detect.kind(header: mp4, ext: "mp4"), .video)
+        XCTAssertEqual(Detect.kind(header: Array("%PDF-1.7\n1 0 obj\n".utf8), ext: "pdf"), .binary)
+    }
+
     func testHighlightFindsKeysAndComments() {
         let env = Highlight.forFile(".env")!.spans("# note\nAPI_KEY=abc\n")
         XCTAssertEqual(env.first?.shade, .comment)
@@ -257,5 +347,7 @@ final class ClipTests: XCTestCase {
         try Data().write(to: dir.appendingPathComponent("a clip.mkv"))
         XCTAssertEqual(Clip.unusedURL(in: dir, stem: "a clip", ext: "mkv").lastPathComponent, "a clip (1).mkv")
         XCTAssertEqual(Clip.stamp(61.25), "1:01.2")
+        XCTAssertEqual(Clip.stem(for: URL(fileURLWithPath: "/v/a.mkv")), "a clip")
+        XCTAssertLessThanOrEqual(Clip.stem(for: URL(fileURLWithPath: "/v/\(String(repeating: "漢", count: 80)).mkv")).utf8.count, 185)
     }
 }
