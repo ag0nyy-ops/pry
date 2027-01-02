@@ -386,15 +386,9 @@ final class Viewer: ObservableObject {
         guard let url else { return }
         let gen = generation
         DispatchQueue.global(qos: .userInitiated).async {
-            let dir = url.deletingLastPathComponent()
-            let files = ((try? FileManager.default.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? [])
-                .filter { (try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
-                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-            guard let i = files.firstIndex(where: { $0.lastPathComponent == url.lastPathComponent }),
-                  files.indices.contains(i + delta) else { return }
+            guard let next = TextFile.neighbor(of: url, delta) else { return }
             // Something else opened while the folder was being read: leave it up.
-            DispatchQueue.main.async { if gen == self.generation { self.open(files[i + delta]) } }
+            DispatchQueue.main.async { if gen == self.generation { self.open(next) } }
         }
     }
 }
